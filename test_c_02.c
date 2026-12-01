@@ -212,12 +212,12 @@ static int start_thread(void *(*fn)(void *), void *arg)
 }
 
 /* 조건 변수를 CLOCK_MONOTONIC 기준으로 만듦 (시스템 시각이 바뀌어도 대기 시간이 틀어지지 않게) */
-static void cond_init_mono(pthread_cond_t *c)
+static void cond_init_mono(pthread_cond_t *d)
 {
     pthread_condattr_t a;
     pthread_condattr_init(&a);
     pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
-    pthread_cond_init(c, &a);
+    pthread_cond_init(d, &a);
     pthread_condattr_destroy(&a);
 }
 
