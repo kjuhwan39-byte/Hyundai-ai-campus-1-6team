@@ -1,6 +1,7 @@
 /*
  * piB 통합 프로그램 (C 버전 v2) — 엘리베이터 안전감지 (하드웨어 종합)
  * piB_main.py 와 같은 동작을 C로 옮긴 것
+ * 개선 범위: 4) epoll/eventfd, 5) timerfd/monotonic/PCM 블록, 6) Critical Section 최소화
  *
  * 흐름:
  *   [평소]  ESP32 엘리베이터는 자체 코드대로 층 버튼에 따라 동작 (piB는 출력만 읽으며 현재 층 추적)
@@ -32,6 +33,12 @@
  *   [개선 1] 상태 변경 단일화 — 상태는 메인 스레드의 fsm_set() 만 바꿈, 다른 스레드는 이벤트 큐로 알림
  *   [개선 2] LCD 비동기 처리 — 전용 LCD 스레드 + 크기 1 큐 (lcd_show 는 바로 돌아옴)
  *   [개선 3] ESP32 통신 개선 — 보내기 큐 + 쓰기 전용 스레드, 긴급 명령 우선, 뮤텍스 분리, 카운터 방식 ACK
+ *   [개선 4] epoll/eventfd — 확인 루프는 센서·이벤트·타이머·재생 종료(pidfd)가 올 때만 깨어남
+ *   [개선 5] timerfd/monotonic/PCM 블록 — 절대시각 타이머, 놓친 마이크 블록 없이 판정, GPIO edge 시각 사용
+ *   [개선 6] Critical Section 최소화 — FD close·쓰기·로그는 Lock 밖 (쓰기는 FD 복제본 사용)
+ *
+ * 병합 메모: 1~3(v2)과 4~6 브랜치를 합친 버전. 구조는 v2(이벤트 큐/FSM/보내기 큐)를 기준으로
+ *   4~6의 내용을 그 위에 적용함. 4~6 브랜치의 직접 write/ev_set 방식과 'w' 중복 전송은 버림.
  *
  * 구현 메모:
  *   GPIO  : 리눅스 GPIO 문자 장치(/dev/gpiochip*)를 직접 사용 (gpiozero 대신, 라이브러리 불필요)
@@ -62,6 +69,10 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/ioctl.h>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
+#include <sys/timerfd.h>
+#include <sys/syscall.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -95,6 +106,8 @@ static atomic_int g_stop = 0;                 /* 종료 신호 — 모든 스레
 static volatile sig_atomic_t g_sigint = 0;    /* Ctrl+C */
 static pthread_mutex_t g_out = PTHREAD_MUTEX_INITIALIZER;
 static char g_calib_file[PATH_MAX + 32];
+/* [4] 실행 중 유지되는 센서 알림 FD. 신호 처리기에서도 write만 수행한다. */
+static volatile sig_atomic_t g_sensor_fd = -1;
 
 static int stopping(void) { return atomic_load(&g_stop) || g_sigint; }
 
@@ -103,6 +116,55 @@ static double mono(void)
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return ts.tv_sec + ts.tv_nsec / 1e9;
+}
+
+/* [4,5] Linux FD 이벤트 및 절대 시각 one-shot 타이머. */
+static void fd_notify(int fd)
+{
+    if (fd < 0) return;
+    int saved = errno;
+    uint64_t one = 1;
+    ssize_t n;
+    do { n = write(fd, &one, sizeof one); } while (n < 0 && errno == EINTR);
+    /* EAGAIN: 이미 읽을 이벤트가 있으므로 추가 wake-up이 필요 없다. */
+    errno = saved;
+}
+
+static void fd_drain(int fd)
+{
+    uint64_t n;
+    ssize_t r;
+    do { r = read(fd, &n, sizeof n); } while (r < 0 && errno == EINTR);
+    /* eventfd(일반 모드)/timerfd는 한 번 읽으면 누적 카운터를 소비한다. */
+}
+
+static int ep_add(int ep, int fd, uint32_t tag)
+{
+    struct epoll_event ev = {.events = EPOLLIN, .data.u32 = tag};
+    return epoll_ctl(ep, EPOLL_CTL_ADD, fd, &ev);
+}
+
+static int timer_at(int fd, double deadline)
+{
+    struct itimerspec it = {0};
+    if (deadline > 0) {
+        it.it_value.tv_sec = (time_t)deadline;
+        it.it_value.tv_nsec = (long)((deadline - it.it_value.tv_sec) * 1e9);
+    }
+    /* deadline=0은 disarm. 시스템 시각 변경의 영향을 받지 않는다. */
+    return timerfd_settime(fd, TFD_TIMER_ABSTIME, &it, NULL);
+}
+
+/* Linux 5.3+에서 자식 종료도 epoll로 감시. 미지원 시 호출부에서 대체. */
+static int child_fd(pid_t pid)
+{
+#ifdef SYS_pidfd_open
+    return pid > 0 ? (int)syscall(SYS_pidfd_open, pid, 0) : -1;
+#else
+    (void)pid;
+    errno = ENOSYS;
+    return -1;
+#endif
 }
 
 static void sleep_s(double s)
@@ -138,13 +200,15 @@ static char *strip(char *s)
     return s;
 }
 
-static void start_thread(void *(*fn)(void *), void *arg)
+static int start_thread(void *(*fn)(void *), void *arg)
 {
     pthread_t th;
-    if (pthread_create(&th, NULL, fn, arg) == 0)
+    if (pthread_create(&th, NULL, fn, arg) == 0) {
         pthread_detach(th);
-    else
-        log_msg("[오류] 스레드 생성 실패");
+        return 1;
+    }
+    log_msg("[오류] 스레드 생성 실패");
+    return 0;
 }
 
 /* 조건 변수를 CLOCK_MONOTONIC 기준으로 만듦 (시스템 시각이 바뀌어도 대기 시간이 틀어지지 않게) */
@@ -206,6 +270,7 @@ static void evq_push(EvQueue *q, int type, const char *src)
     q->n++;
     pthread_cond_signal(&q->c);
     pthread_mutex_unlock(&q->m);
+    fd_notify(g_sensor_fd);     /* [4] 확인 중(epoll 대기)인 메인 스레드도 깨움 — q/e/t 입력 즉시 반영 */
 }
 
 /* 이벤트 하나 꺼내기. timeout 초 동안 없으면 0 (timeout <= 0 이면 기다리지 않음) */
@@ -300,7 +365,8 @@ static int proc_running(Proc *p)
 {
     if (!p || p->pid <= 0 || p->done) return 0;
     int st;
-    pid_t r = waitpid(p->pid, &st, WNOHANG);
+    pid_t r;
+    do { r = waitpid(p->pid, &st, WNOHANG); } while (r < 0 && errno == EINTR);
     if (r == 0) return 1;
     p->done = 1;
     return 0;
@@ -639,9 +705,10 @@ static int esp_open(Esp *e)
 static void esp_reconnect(Esp *e)
 {
     pthread_mutex_lock(&e->fd_m);
-    if (e->fd >= 0) close(e->fd);
+    int old_fd = e->fd;
     e->fd = -1;
     pthread_mutex_unlock(&e->fd_m);
+    if (old_fd >= 0) close(old_fd);    /* [6] close는 연결 Lock 밖 */
     log_msg("[ESP] 연결 대기 중... (USB 케이블 확인)");
     while (!stopping()) {
         if (esp_open(e)) {
@@ -668,10 +735,7 @@ static void esp_handle_line(Esp *e, char *raw)
 {
     char *line = strip(raw);
     if (!*line) return;
-    pthread_mutex_lock(&g_out);
-    printf("    [ESP] %s\n", line);
-    fflush(stdout);
-    pthread_mutex_unlock(&g_out);
+    /* [4,6] 로그 출력 대기보다 상태/ACK 알림을 먼저 처리한다. */
     int fl = parse_floor(line);
     if (fl) atomic_store(&e->floor, fl);
     if (strcasestr(line, "emergency triggered") || strcasestr(line, "already emergency")) {
@@ -680,6 +744,10 @@ static void esp_handle_line(Esp *e, char *raw)
         pthread_cond_broadcast(&e->ack_c);
         pthread_mutex_unlock(&e->ack_m);
     }
+    pthread_mutex_lock(&g_out);
+    printf("    [ESP] %s\n", line);
+    fflush(stdout);
+    pthread_mutex_unlock(&g_out);
 }
 
 /* 읽기 스레드: ESP32 출력을 줄 단위로 읽음, 끊기면 재연결 */
@@ -751,10 +819,18 @@ static int esp_write_now(Esp *e, const TxItem *it, int urgent)
 {
     char buf[40];
     int n = snprintf(buf, sizeof buf, "%s\n", it->cmd);
+    int fd = -1, error = 0;
     for (;;) {                                       /* 끊겨 있으면 긴급 명령만 재연결을 잠깐 기다림 */
+        /* [6] fd_m 은 FD 복제하는 짧은 구간만 잡음 → 쓰는 동안(최대 0.5초) 읽기/재연결 스레드가 막히지 않음.
+           복제본을 쓰므로 그 사이 재연결이 원본을 닫아도 엉뚱한 FD에 쓰는 일이 없음 */
         pthread_mutex_lock(&e->fd_m);
-        if (e->fd >= 0) break;                       /* fd_m 을 잡은 채로 아래에서 씀 */
+        int connected = e->fd >= 0;
+        if (connected) {
+            fd = fcntl(e->fd, F_DUPFD_CLOEXEC, 0);
+            if (fd < 0) error = errno;
+        }
         pthread_mutex_unlock(&e->fd_m);
+        if (fd >= 0 || error) break;
         if (!urgent || mono() - it->t > TX_URGENT_WAIT) {
             log_msg("[ESP] 연결 끊김 상태 — '%s' 전송 실패%s", it->cmd, urgent ? " (3초 기다려도 연결 안 됨)" : "");
             return 0;
@@ -762,26 +838,24 @@ static int esp_write_now(Esp *e, const TxItem *it, int urgent)
         sleep_s(0.1);
     }
     int off = 0;
-    double t0 = mono();
-    while (off < n) {
-        ssize_t w = write(e->fd, buf + off, n - off);
-        if (w > 0) { off += w; continue; }
-        if (w < 0 && errno != EAGAIN && errno != EINTR) {
-            int er = errno;
-            pthread_mutex_unlock(&e->fd_m);
-            log_msg("[ESP] '%s' 전송 실패: %s", it->cmd, strerror(er));
-            return 0;
-        }
-        double left = 0.5 - (mono() - t0);           /* 쓰기 제한시간 0.5초 */
-        if (left <= 0) {
-            pthread_mutex_unlock(&e->fd_m);
-            log_msg("[ESP] '%s' 전송 실패: 시간 초과", it->cmd);
-            return 0;
-        }
-        struct pollfd pf = {e->fd, POLLOUT, 0};
-        poll(&pf, 1, (int)(left * 1000) + 1);
+    double deadline = mono() + 0.5;                  /* 쓰기 제한시간 0.5초 */
+    while (!error && off < n) {
+        double left = deadline - mono();
+        if (left <= 0) { error = ETIMEDOUT; break; }
+        ssize_t w = write(fd, buf + off, (size_t)(n - off));
+        if (w > 0) { off += (int)w; continue; }
+        if (w < 0 && errno == EINTR) continue;
+        if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK) { error = errno; break; }
+        struct pollfd pf = {fd, POLLOUT, 0};
+        int r = poll(&pf, 1, (int)ceil(left * 1000));
+        if (r < 0 && errno != EINTR) error = errno;
+        else if (r > 0 && (pf.revents & (POLLERR | POLLHUP | POLLNVAL))) error = EIO;
     }
-    pthread_mutex_unlock(&e->fd_m);
+    if (fd >= 0) close(fd);
+    if (error) {                                     /* 로그는 Lock 밖에서 */
+        log_msg("[ESP] '%s' 전송 실패: %s", it->cmd, strerror(error));
+        return 0;
+    }
     return 1;
 }
 
@@ -841,6 +915,10 @@ static int esp_send(Esp *e, const char *cmd)
 {
     if (e->no_esp) {
         log_msg("[ESP 없음] '%s' 전송 생략", cmd);
+        return 0;
+    }
+    if (strlen(cmd) >= sizeof ((TxItem *)0)->cmd) {
+        log_msg("[ESP] 명령이 너무 김 — 전송 생략");
         return 0;
     }
     int urgent = is_urgent(cmd);
@@ -909,9 +987,10 @@ static void esp_close(Esp *e)
     esp_send(e, "s");
     esp_flush(e, 1.0);                               /* 's' 가 실제로 나갈 때까지 */
     pthread_mutex_lock(&e->fd_m);
-    if (e->fd >= 0) close(e->fd);
+    int old_fd = e->fd;
     e->fd = -1;
     pthread_mutex_unlock(&e->fd_m);
+    if (old_fd >= 0) close(old_fd);                  /* [6] close는 Lock 밖 */
 }
 
 /* ---------------- 스피커 ---------------- */
@@ -1082,12 +1161,16 @@ static double load_mic_db_voice(void)
  * arecord로 계속 녹음하며 50ms마다 음량(dBFS) 계산. 0 dBFS가 최대, 조용하면 -60 근처 */
 #define MIC_RATE 16000
 #define MIC_BLOCK 800
+#define MIC_HISTORY 128
+typedef struct { uint64_t seq; double t, db; } MicSample;
 typedef struct {
     pid_t pid;
     int out_fd, err_fd;
     pthread_mutex_t m;
     double db, baseline;
     int has_baseline;
+    uint64_t seq;               /* [4,5] 실제 PCM 블록 번호 */
+    MicSample history[MIC_HISTORY];
     atomic_int ok, track_baseline;
 } Mic;
 
@@ -1108,6 +1191,31 @@ static int mic_baseline(Mic *mc, double *out)
     return has;
 }
 
+/* [4,5,6] 최신값 대신 아직 읽지 않은 PCM 블록들을 복사한다.
+   Lock 안에서는 작은 메모리 복사만, 판정/로그는 호출자가 Lock 밖에서. */
+static uint64_t mic_cursor(Mic *mc)
+{
+    pthread_mutex_lock(&mc->m);
+    uint64_t seq = mc->seq;
+    pthread_mutex_unlock(&mc->m);
+    return seq;
+}
+
+static size_t mic_samples(Mic *mc, uint64_t *cursor, MicSample out[MIC_HISTORY], int *lost)
+{
+    pthread_mutex_lock(&mc->m);
+    uint64_t end = mc->seq;
+    *lost = end - *cursor > MIC_HISTORY;
+    if (*lost) *cursor = end - MIC_HISTORY;
+    size_t n = 0;
+    while (*cursor < end) {
+        ++*cursor;
+        out[n++] = mc->history[*cursor % MIC_HISTORY];
+    }
+    pthread_mutex_unlock(&mc->m);
+    return n;
+}
+
 static void *mic_loop(void *arg)
 {
     Mic *mc = arg;
@@ -1126,8 +1234,9 @@ static void *mic_loop(void *arg)
             ssize_t n = read(mc->err_fd, err, sizeof err - 1);
             err[n > 0 ? n : 0] = '\0';
             char *e = strip(err);
-            log_msg("[마이크] 녹음 중단 — %s", *e ? e : "장치 확인 필요 (arecord -l)");
             atomic_store(&mc->ok, 0);
+            fd_notify(g_sensor_fd);
+            log_msg("[마이크] 녹음 중단 — %s", *e ? e : "장치 확인 필요 (arecord -l)");
             return NULL;
         }
         atomic_store(&mc->ok, 1);
@@ -1138,13 +1247,17 @@ static void *mic_loop(void *arg)
         }
         double rms = sqrt(sum / MIC_BLOCK) + 1e-9;
         double db = 20 * log10(rms / 32768);
+        double captured = mono();    /* 블록 수신 완료 시각 (ADC 하드웨어 시각 아님) */
         pthread_mutex_lock(&mc->m);
         mc->db = db;
+        ++mc->seq;
+        mc->history[mc->seq % MIC_HISTORY] = (MicSample){mc->seq, captured, db};
         if (atomic_load(&mc->track_baseline)) {     /* 평상시 주변 소음 수준 기억 */
             mc->baseline = mc->has_baseline ? 0.98 * mc->baseline + 0.02 * db : db;
             mc->has_baseline = 1;
         }
         pthread_mutex_unlock(&mc->m);
+        fd_notify(g_sensor_fd);       /* [4] 새 블록이 있을 때만 확인 스레드를 깨움 */
     }
     return NULL;
 }
@@ -1154,6 +1267,7 @@ static void mic_start(Mic *mc, const char *device)
     pthread_mutex_init(&mc->m, NULL);
     mc->db = -100.0;
     mc->has_baseline = 0;
+    mc->seq = 0;
     mc->pid = -1;
     atomic_store(&mc->ok, 0);
     atomic_store(&mc->track_baseline, 1);
@@ -1164,7 +1278,7 @@ static void mic_start(Mic *mc, const char *device)
     }
     char rate[16];
     snprintf(rate, sizeof rate, "%d", MIC_RATE);
-    char *argv[12];
+    char *argv[13];              /* -D 장치 + NULL까지 수용 */
     int i = 0;
     argv[i++] = "arecord"; argv[i++] = "-q"; argv[i++] = "-f"; argv[i++] = "S16_LE";
     argv[i++] = "-c"; argv[i++] = "1"; argv[i++] = "-r"; argv[i++] = rate;
@@ -1193,44 +1307,43 @@ static void mic_stop(Mic *mc)
 }
 
 /* ---------------- 진동 센서 (SW-420) ----------------
- * 벽을 한 번 치면 센서 출력이 수 ms 간격으로 여러 번 튀는데(채터링), 이를 묶어서 '노크 1번'으로 만든다.
- *   1) 펄스 수집: GPIO 엣지 이벤트(올라감/내려감 모두)로 짧은 펄스도 놓치지 않음 (+2ms 폴링 보완)
- *   2) 묶기: 펄스 사이가 KNOCK_GAP 보다 짧으면 같은 노크
- *   3) 거르기: 펄스가 너무 적으면(잡음) / 떨림이 너무 길면(모터 진동) 무시
- *   4) 간격: 직전 노크와 KNOCK_MIN_INTERVAL 보다 가까우면 무시
- *   5) 두 번 판정: KNOCK_PAIR_WINDOW 안에 든 노크 수를 count 로 제공 */
+ * [4,5] GPIO edge + timerfd + reset eventfd를 epoll로 대기한다.
+ * 양쪽 edge를 세고, 논리 HIGH(진동 활성) 유지 중에는 노크를 종료하지 않는다.
+ * 마지막 비활성 edge 이후 120ms 동안 조용하면 노크 하나를 확정한다. */
 #define MAX_KNOCKS 64
+#define KNOCK_EP_GPIO  1
+#define KNOCK_EP_TIMER 2
+#define KNOCK_EP_RESET 3
 typedef struct {
-    int fd;
+    int fd, ep, timer, reset_fd;
     pthread_mutex_t m;
     atomic_int verbose, count;
     atomic_long total_pulses;
     double knocks[MAX_KNOCKS];
     int nknocks;
-    int in_burst, burst_pulses;
-    double burst_start, last_active;
+    int in_burst, burst_pulses, active;
+    double burst_start, last_active, reset_at, confirmed_at;
 } Knock;
 
-static void knock_on_edge(Knock *k, double t)
-{
-    pthread_mutex_lock(&k->m);
-    atomic_fetch_add(&k->total_pulses, 1);
-    if (!k->in_burst) { k->in_burst = 1; k->burst_start = t; k->burst_pulses = 0; }
-    k->burst_pulses++;
-    if (t > k->last_active) k->last_active = t;
-    pthread_mutex_unlock(&k->m);
-}
+typedef struct {
+    int valid, pulses, count, confirmed;
+    double length;
+    const char *reason;
+} KnockReport;
 
-static void knock_finish(Knock *k, double start, double length, int pulses)
+/* 호출자는 k->m 보유. 상태 변경만 수행하고 로그/알림/시스템콜은 밖에서. */
+static void knock_finish_locked(Knock *k, KnockReport *r)
 {
-    char info[64];
-    snprintf(info, sizeof info, "펄스 %d개, 길이 %.0fms", pulses, length * 1000);
-    const char *reason = NULL;
-    pthread_mutex_lock(&k->m);
-    if (pulses < KNOCK_MIN_PULSES) reason = "잡음";
-    else if (length > KNOCK_MAX_LEN) reason = "지속 진동";
-    else if (k->nknocks && start - k->knocks[k->nknocks - 1] < KNOCK_MIN_INTERVAL) reason = "너무 붙음";
-    if (!reason) {
+    double start = k->burst_start;
+    double length = k->last_active - start;
+    int pulses = k->burst_pulses;
+    *r = (KnockReport){.valid=1, .pulses=pulses, .length=length};
+    k->in_burst = 0;
+    if (pulses < KNOCK_MIN_PULSES) r->reason = "잡음";
+    else if (length > KNOCK_MAX_LEN) r->reason = "지속 진동";
+    else if (k->nknocks && start - k->knocks[k->nknocks - 1] < KNOCK_MIN_INTERVAL)
+        r->reason = "너무 붙음";
+    if (!r->reason) {
         int j = 0;
         for (int i = 0; i < k->nknocks; i++)
             if (start - k->knocks[i] <= KNOCK_PAIR_WINDOW) k->knocks[j++] = k->knocks[i];
@@ -1238,50 +1351,117 @@ static void knock_finish(Knock *k, double start, double length, int pulses)
         k->knocks[j++] = start;
         k->nknocks = j;
         atomic_store(&k->count, j);
+        if (j >= KNOCKS_NEEDED && k->confirmed_at == 0) {
+            k->confirmed_at = k->last_active + KNOCK_GAP;
+            r->confirmed = 1;
+        }
     }
-    int cnt = k->nknocks;
-    pthread_mutex_unlock(&k->m);
+    r->count = k->nknocks;
+}
+
+static void knock_report(Knock *k, const KnockReport *r)
+{
+    if (!r->valid) return;
+    if (r->confirmed) fd_notify(g_sensor_fd);
     if (!atomic_load(&k->verbose)) return;
-    if (reason) log_msg("[진동] 무시 (%s: %s)", reason, info);
-    else log_msg("[진동] 노크 인정 (%s) → %.0f초 안에 %d번", info, KNOCK_PAIR_WINDOW, cnt);
+    if (r->reason) log_msg("[진동] 무시 (%s: 펄스 %d개, 길이 %.0fms)", r->reason, r->pulses, r->length * 1000);
+    else log_msg("[진동] 노크 인정 (펄스 %d개, 길이 %.0fms) → %.0f초 안에 %d번",
+                 r->pulses, r->length * 1000, KNOCK_PAIR_WINDOW, r->count);
+}
+
+/* reset 시 HIGH 상태였다면 기존 동작처럼 새 관측 구간부터 활성으로 취급. */
+static void knock_seed_locked(Knock *k)
+{
+    if (k->active && !k->in_burst) {
+        k->in_burst = 1;
+        k->burst_start = k->last_active = k->reset_at;
+        k->burst_pulses = 1;
+    }
+}
+
+static void knock_on_edge(Knock *k, double t, int active)
+{
+    KnockReport r = {0};
+    pthread_mutex_lock(&k->m);
+    atomic_fetch_add(&k->total_pulses, 1);
+    if (t < k->reset_at) {
+        /* reset 이전에 커널 큐에 쌓인 edge는 새 노크로 세지 않는다. */
+        k->active = active;
+        pthread_mutex_unlock(&k->m);
+        return;
+    }
+    knock_seed_locked(k);
+    /* 스케줄링이 늦어 timer와 새 edge가 함께 도착해도 실제 edge 시각으로 분리. */
+    if (k->in_burst && !k->active && t - k->last_active >= KNOCK_GAP)
+        knock_finish_locked(k, &r);
+    if (!k->in_burst) { k->in_burst = 1; k->burst_start = t; k->burst_pulses = 0; }
+    k->active = active;
+    k->burst_pulses++;
+    k->last_active = t;
+    pthread_mutex_unlock(&k->m);
+    knock_report(k, &r);
+}
+
+static double knock_update(Knock *k, double now)
+{
+    KnockReport r = {0};
+    double deadline = 0;
+    pthread_mutex_lock(&k->m);
+    knock_seed_locked(k);
+    if (k->in_burst && !k->active) {
+        deadline = k->last_active + KNOCK_GAP;
+        if (now >= deadline) { knock_finish_locked(k, &r); deadline = 0; }
+    }
+    pthread_mutex_unlock(&k->m);
+    knock_report(k, &r);
+    return deadline;
+}
+
+static double knock_confirmed(Knock *k)
+{
+    if (!k) return 0;
+    pthread_mutex_lock(&k->m);
+    double t = k->confirmed_at;
+    pthread_mutex_unlock(&k->m);
+    return t;
 }
 
 static void *knock_loop(void *arg)
 {
     Knock *k = arg;
+    struct epoll_event events[3];
     while (!stopping()) {
-        struct pollfd pf = {k->fd, POLLIN, 0};
-        int r = poll(&pf, 1, 2);                     /* 2ms 폴링 (엣지 감지 보완) */
-        if (r > 0 && (pf.revents & POLLIN)) {
-            struct gpio_v2_line_event ev[16];
-            ssize_t n = read(k->fd, ev, sizeof ev);
-            for (ssize_t i = 0; n > 0 && i < n / (ssize_t)sizeof ev[0]; i++)
-                knock_on_edge(k, ev[i].timestamp_ns / 1e9);   /* 커널이 기록한 정확한 시각 */
+        int n = epoll_wait(k->ep, events, 3, -1);
+        if (n < 0) { if (errno == EINTR) continue; break; }
+        int gpio_ready = 0, error = 0;
+        for (int i = 0; i < n; i++) {
+            if (events[i].data.u32 == KNOCK_EP_GPIO) {
+                if (events[i].events & (EPOLLERR | EPOLLHUP)) error = 1;
+                gpio_ready = 1;
+            } else if (events[i].data.u32 == KNOCK_EP_TIMER) {
+                fd_drain(k->timer);
+                gpio_ready = 1;    /* timer와 동시에 도착한 edge를 먼저 처리 */
+            } else if (events[i].data.u32 == KNOCK_EP_RESET) {
+                fd_drain(k->reset_fd);
+                gpio_ready = 1;
+            }
         }
-        int value = gpio_get(k->fd);
-        if (value < 0) {
-            if (stopping()) return NULL;
-            sleep_s(0.1);
-            continue;
+        if (error) break;
+        if (gpio_ready) {
+            struct gpio_v2_line_event ev[32];
+            for (;;) {
+                ssize_t bytes = read(k->fd, ev, sizeof ev);
+                if (bytes < 0 && errno == EINTR) continue;
+                if (bytes < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+                if (bytes <= 0 || bytes % (ssize_t)sizeof ev[0]) { error = 1; break; }
+                for (ssize_t i = 0; i < bytes / (ssize_t)sizeof ev[0]; i++)
+                    knock_on_edge(k, ev[i].timestamp_ns / 1e9,
+                                  ev[i].id == GPIO_V2_LINE_EVENT_RISING_EDGE);
+            }
         }
-        double now = mono();
-        int done = 0, pulses = 0;
-        double start = 0, length = 0;
-        pthread_mutex_lock(&k->m);
-        if (value) {                                  /* HIGH가 길게 유지되는 경우도 떨림으로 계산 */
-            if (!k->in_burst) { k->in_burst = 1; k->burst_start = now; k->burst_pulses = 1; }
-            k->last_active = now;
-        }
-        if (k->in_burst && now - k->last_active > KNOCK_GAP) {
-            done = 1;
-            start = k->burst_start;
-            length = k->last_active - k->burst_start;
-            pulses = k->burst_pulses;
-            k->in_burst = 0;
-        }
-        pthread_mutex_unlock(&k->m);
-        if (done) knock_finish(k, start, length, pulses);
+        if (error || timer_at(k->timer, knock_update(k, mono())) < 0) break;
     }
+    if (!stopping()) log_msg("[진동] GPIO/epoll/timerfd 오류 — 센서 감지 중단");
     return NULL;
 }
 
@@ -1297,20 +1477,48 @@ static Knock *knock_open(int pin, int active_low)
         return NULL;
     }
     Knock *k = calloc(1, sizeof *k);
+    if (!k) { close(fd); return NULL; }
     k->fd = fd;
+    k->ep = k->timer = k->reset_fd = -1;
     pthread_mutex_init(&k->m, NULL);
-    start_thread(knock_loop, k);
-    return k;
+    atomic_init(&k->count, 0);
+    atomic_init(&k->verbose, 0);
+    atomic_init(&k->total_pulses, 0);
+    int fl = fcntl(fd, F_GETFL);
+    int initial = gpio_get(fd);
+    k->reset_at = mono();
+    k->active = initial > 0;
+    if (initial < 0 || fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0) goto fail;
+    k->ep = epoll_create1(EPOLL_CLOEXEC);
+    k->timer = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+    k->reset_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (k->ep < 0 || k->timer < 0 || k->reset_fd < 0 ||
+        ep_add(k->ep, fd, KNOCK_EP_GPIO) < 0 || ep_add(k->ep, k->timer, KNOCK_EP_TIMER) < 0 ||
+        ep_add(k->ep, k->reset_fd, KNOCK_EP_RESET) < 0) goto fail;
+    fd_notify(k->reset_fd);         /* 초기 논리 레벨부터 반영 */
+    if (start_thread(knock_loop, k)) return k;
+fail:
+    log_msg("[진동] 이벤트 초기화 실패 — 마이크로만 확인");
+    if (k->ep >= 0) close(k->ep);
+    if (k->timer >= 0) close(k->timer);
+    if (k->reset_fd >= 0) close(k->reset_fd);
+    close(fd);
+    pthread_mutex_destroy(&k->m);
+    free(k);
+    return NULL;
 }
 
 static void knock_reset(Knock *k)
 {
     if (!k) return;
     pthread_mutex_lock(&k->m);
+    k->reset_at = mono();
     k->nknocks = 0;
     atomic_store(&k->count, 0);
     k->in_burst = 0;
+    k->confirmed_at = 0;
     pthread_mutex_unlock(&k->m);
+    fd_notify(k->reset_fd);         /* worker가 이전 타이머를 재설정 */
 }
 
 /* ---------------- 설정값 (명령행 인자) ---------------- */
@@ -1480,69 +1688,115 @@ static void drain_events_during_alert(void)
  * - 음성 재생 중: 스피커 소리를 비명으로 착각하지 않도록 높은 기준(mic_db_voice) 사용
  * - 음성 종료 후: 평상시 기준(mic_db) 사용
  * - 확인되는 즉시 음성을 끊고 CONF_VOICE / CONF_KNOCK 반환, 시간이 다 되면 CONF_NONE */
-static int confirm(Proc *proc)
+/* [4,5] 실제로 새로 수신한 800-sample PCM 블록만 카운트한다. */
+static int loud_block(int *consecutive, double db, double threshold)
+{
+    if (db > threshold) ++*consecutive;
+    else *consecutive = 0;
+    return (double)*consecutive * MIC_BLOCK / MIC_RATE >= LOUD_HOLD - 1e-9;
+}
+
+static int confirm(Proc *proc, uint64_t cursor, double listen_start)
 {
     double base;
     if (!mic_baseline(&A.mic, &base)) base = -60;
     double thr = A.a.has_mic_db ? A.a.mic_db : fmax(-35.0, base + 20);
     double thr_voice = fmax(thr, A.mic_db_voice);
+    int loud_n = 0, result = CONF_NONE;
+    double voice_end = -1;
+    char last_l2[32] = "";
+    enum { WAKE_SENSOR=1, WAKE_TIMER, WAKE_PLAYER };
+    int ep = epoll_create1(EPOLL_CLOEXEC);
+    int timer = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+    int player = -1;
+    if (ep < 0 || timer < 0 || ep_add(ep, g_sensor_fd, WAKE_SENSOR) < 0 ||
+        ep_add(ep, timer, WAKE_TIMER) < 0) {
+        log_msg("[오류] 확인 이벤트 초기화 실패: %s", strerror(errno));
+        goto done;
+    }
+    if (proc && proc->pid > 0 && !proc->done) {
+        player = child_fd(proc->pid);
+        if (player >= 0 && ep_add(ep, player, WAKE_PLAYER) < 0) { close(player); player = -1; }
+        if (player < 0) log_msg("[타이밍] pidfd 미지원 — 재생 종료만 50ms 타이머로 확인");
+    }
     log_msg("확인 시작 — 소리 기준: 음성 중 %.1f / 음성 후 %.1f dBFS (평소 %.1f), 노크 %d번, 음성 후 %.0f초 대기",
             thr_voice, thr, base, KNOCKS_NEEDED, CONFIRM_WINDOW);
     if (base > thr - 5)
         log_msg("[주의] 평소 소음(%.1f)이 기준(%.1f)에 가까움 — 소음만으로 인정될 수 있음", base, thr);
     if (!atomic_load(&A.mic.ok))
-        log_msg("[마이크] 동작하지 않음 — 진동센서로만 확인");
-    if (A.knock) {
-        knock_reset(A.knock);
-        atomic_store(&A.knock->verbose, 1);
-    }
-    int loud_n = 0, result = CONF_NONE;
-    double voice_end = -1;
-    char last_l2[32] = "";
-    while (atomic_load(&A.running) && !g_sigint) {
+        log_msg("[마이크] 아직 동작하지 않음 — 진동센서로도 확인");
+
+    while (atomic_load(&A.running) && !stopping()) {
+        /* 먼저 누적 wake-up 소비. 이후에 들어온 이벤트는 다음 epoll에서 다시 깨운다. */
+        fd_drain(g_sensor_fd);
+        fd_drain(timer);
         drain_events_during_alert();
-        double now = mono();
         int playing = proc_running(proc);
+        double now = mono();
         if (!playing && voice_end < 0) {
             voice_end = now;
+            if (player >= 0) { epoll_ctl(ep, EPOLL_CTL_DEL, player, NULL); close(player); player = -1; }
             log_msg("안내 음성 종료 → %.0f초 더 대기", CONFIRM_WINDOW);
         }
+        double deadline = voice_end < 0 ? INFINITY : voice_end + CONFIRM_WINDOW;
+
+        /* 새 블록 전체를 한 번에 복사: LCD/스케줄링 중 모인 블록도 누락 없이 판정.
+           history가 넘치면 연속성을 알 수 없으므로 이전 누적을 초기화한다. */
+        MicSample samples[MIC_HISTORY];
+        int lost;
+        size_t n = mic_samples(&A.mic, &cursor, samples, &lost);
+        if (lost) { loud_n = 0; log_msg("[마이크] 블록 큐 초과 — 연속 음량 판정 초기화"); }
+        for (size_t i = 0; i < n; i++) {
+            MicSample *s = &samples[i];
+            if (s->t < listen_start || s->t > deadline) { loud_n = 0; continue; }
+            int in_voice = voice_end < 0 || s->t < voice_end + VOICE_TAIL;
+            double cur_thr = in_voice ? thr_voice : thr;
+            if (loud_block(&loud_n, s->db, cur_thr)) {
+                log_msg("큰 소리 확인 (%.1f dBFS > %.1f%s)", s->db, cur_thr, in_voice ? ", 음성 재생/잔향 중" : "");
+                result = CONF_VOICE;
+                break;
+            }
+        }
+        if (result != CONF_NONE) break;
+        if (!atomic_load(&A.mic.ok)) loud_n = 0;
+        double kt = knock_confirmed(A.knock);
+        if (kt > 0 && kt >= listen_start && kt <= deadline) {
+            log_msg("노크 %d번 이상 확인%s", KNOCKS_NEEDED, playing ? " (음성 재생 중)" : "");
+            result = CONF_KNOCK;
+            break;
+        }
+        now = mono();
+        if (now >= deadline) break;
+
+        /* 타이머는 절대시각으로 설정해 누적 drift를 방지한다. LCD는 [개선 2] 비동기라 바로 돌아옴. */
         char l2[32];
+        double next = 0;
         if (voice_end >= 0) {
-            double left = CONFIRM_WINDOW - (now - voice_end);
-            if (left <= 0) break;
-            snprintf(l2, sizeof l2, "Shout/Knock2 %2ds", (int)ceil(left));
+            double left = deadline - now;
+            int seconds = (int)ceil(left);
+            snprintf(l2, sizeof l2, "Shout/Knock2 %2ds", seconds);
+            next = deadline - (seconds - 1);
         } else {
             snprintf(l2, sizeof l2, "Shout/Knock x2");
+            if (player < 0) next = now + 0.05;  /* 오래된 커널: 재생 종료 확인만 fallback */
         }
+        if (timer_at(timer, next) < 0) { log_msg("[오류] 확인 타이머 설정 실패: %s", strerror(errno)); break; }
         if (strcmp(l2, last_l2) != 0) {
             lcd_show(&A.lcd, "Danger detected?", l2);    /* 비동기 — 감지 루프를 멈추지 않음 */
             snprintf(last_l2, sizeof last_l2, "%s", l2);
         }
-
-        int in_voice = playing || (voice_end >= 0 && now - voice_end < VOICE_TAIL);
-        double cur_thr = in_voice ? thr_voice : thr;
-        double db = mic_db(&A.mic);
-        if (atomic_load(&A.mic.ok) && db > cur_thr) {
-            loud_n++;
-            if (loud_n * 0.05 >= LOUD_HOLD - 1e-9) {
-                log_msg("큰 소리 확인 (%.1f dBFS > %.1f%s)", db, cur_thr, in_voice ? ", 음성 재생 중" : "");
-                result = CONF_VOICE;
-                break;
-            }
-        } else {
-            loud_n = 0;
-        }
-        if (A.knock && atomic_load(&A.knock->count) >= KNOCKS_NEEDED) {
-            log_msg("노크 %d번 확인%s", atomic_load(&A.knock->count), playing ? " (음성 재생 중)" : "");
-            result = CONF_KNOCK;
-            break;
-        }
-        sleep_s(0.05);
+        if (!atomic_load(&A.running) || stopping()) break;
+        struct epoll_event events[3];
+        int nr = epoll_wait(ep, events, 3, -1);
+        if (nr < 0 && errno != EINTR) { log_msg("[오류] 확인 epoll 실패: %s", strerror(errno)); break; }
     }
+done:
+    if (player >= 0) close(player);
+    if (timer >= 0) close(timer);
+    if (ep >= 0) close(ep);
     if (A.knock) atomic_store(&A.knock->verbose, 0);
     if (proc_running(proc)) {
-        proc_terminate(proc);              /* 확인되면 안내 음성 즉시 중단 */
+        proc_terminate(proc);
         log_msg("안내 음성 중단");
     }
     return result;
@@ -1580,6 +1834,11 @@ static void app_init(void)
     atomic_store(&A.state, IDLE);
     atomic_store(&A.running, 1);
     evq_init(&A.events);
+    g_sensor_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (g_sensor_fd < 0) {
+        log_msg("[오류] 센서 eventfd 생성 실패: %s", strerror(errno));
+        exit(1);
+    }
 
     char err[256];
     if (!lcd_open(&A.lcd, err, sizeof err))
@@ -1602,6 +1861,13 @@ static void handle_danger(const char *src)
     double t_sig = mono();
     fsm_set(ALERT, src);
     atomic_store(&A.mic.track_baseline, 0);     /* 안내 음성/비명이 평소 소음으로 섞이지 않게 */
+    /* [4,5] 안내 음성 실행 전부터 새 PCM/노크 관측을 시작한다. */
+    uint64_t cursor = mic_cursor(&A.mic);
+    double listen_start = mono();
+    if (A.knock) {
+        knock_reset(A.knock);
+        atomic_store(&A.knock->verbose, 1);
+    }
     Proc proc;
     if (access(A.a.voice, F_OK) == 0) {
         log_msg("위험 의심 신호 수신 → 안내 음성 + 감지 시작");
@@ -1612,7 +1878,7 @@ static void handle_danger(const char *src)
     }
 
     /* 2) 확인 (음성 재생 중 + 음성 끝난 뒤 CONFIRM_WINDOW초) */
-    int how = confirm(&proc);
+    int how = confirm(&proc, cursor, listen_start);
     atomic_store(&A.mic.track_baseline, 1);
     if (g_sigint || !atomic_load(&A.running)) return;
     if (how == CONF_NONE) {
@@ -1797,10 +2063,11 @@ static void test_mode(void)
         char bar[64];
         memset(bar, '#', nb);
         bar[nb] = '\0';
+        int raw = knock ? gpio_get(knock->fd) : -1;  /* [6] GPIO ioctl은 출력 Lock 밖 */
         pthread_mutex_lock(&g_out);
         if (knock)
             printf("\r  마이크 %6.1f dBFS %-30s | 진동핀 %d | 펄스 %ld | 노크 %d  ", db, bar,
-                   gpio_get(knock->fd), atomic_load(&knock->total_pulses), atomic_load(&knock->count));
+                   raw, atomic_load(&knock->total_pulses), atomic_load(&knock->count));
         else
             printf("\r  마이크 %6.1f dBFS %-30s | 진동센서 없음  ", db, bar);
         fflush(stdout);
@@ -1816,7 +2083,14 @@ static void test_mode(void)
 }
 
 /* ---------------- 시작 ---------------- */
-static void on_signal(int sig) { (void)sig; g_sigint = 1; }
+static void on_signal(int sig)
+{
+    (void)sig;
+    int saved = errno;
+    g_sigint = 1;
+    fd_notify(g_sensor_fd);         /* write는 async-signal-safe, Mutex 사용 금지 */
+    errno = saved;
+}
 
 static void usage(const char *prog)
 {
