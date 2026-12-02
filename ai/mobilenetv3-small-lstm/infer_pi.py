@@ -9,7 +9,7 @@
   - 임계값 0.26 = seed 44의 Val Recall >= 0.8 기준 (연속 3번 방식)
 
 실행
-  python infer_pi.py                          # 파이 카메라
+  python infer_pi.py                          # 파이 카메라 (기본 640x360)
   python infer_pi.py --video test.mp4         # 영상 파일로 테스트 (카메라 없이)
 """
 import argparse
@@ -153,8 +153,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--weights", default="weights/mbv3s_lstm_mil_seed44.pt")
     ap.add_argument("--video", default=None, help="영상 파일로 테스트할 때 경로")
-    ap.add_argument("--width", type=int, default=320)
-    ap.add_argument("--height", type=int, default=240)
+    ap.add_argument("--width", type=int, default=640)    # 카메라 출력 640x360 (16:9) 그대로 받음
+    ap.add_argument("--height", type=int, default=360)   # 전처리에서 화면 전체를 224x224로 줄임
     ap.add_argument("--threads", type=int, default=4, help="라즈베리파이4는 4코어")
     args = ap.parse_args()
 
