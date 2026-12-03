@@ -115,8 +115,18 @@ class PersonDetector:
         self.i, self.dtype = d['index'], d['dtype']
         self.h, self.w = int(d['shape'][1]), int(d['shape'][2])
         self.outs = self.it.get_output_details()
-        if len(self.outs) < 3:
-            raise ValueError('물체 감지 모델이 아닌 것 같습니다 (출력이 4개인 모델이 필요)')
+        shapes = [tuple(int(v) for v in o['shape']) for o in self.outs]
+        n_box = [s for s in shapes if len(s) == 3 and s[-1] == 4]
+        n_vec = [s for s in shapes if len(s) == 2 and n_box and s[-1] == n_box[0][1]]
+        if not n_box or len(n_vec) < 2:
+            raise SystemExit(
+                '\n[오류] 이 사람 감지 모델은 후처리(NMS)가 포함되지 않은 모델입니다.\n'
+                f'       출력 형식: {shapes}\n'
+                '       rvd_pi.py에는 "상자, 클래스, 점수, 개수" 4개를 바로 내는 모델이 필요합니다. 아래 중 하나를 받으세요.\n'
+                '       wget -O efficientdet_lite0.tflite https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/int8/1/efficientdet_lite0.tflite\n'
+                '       (또는) wget https://storage.googleapis.com/download.tensorflow.org/models/tflite/coco_ssd_mobilenet_v1_1.0_quant_2018_06_29.zip'
+                ' && unzip coco_ssd_mobilenet_v1_1.0_quant_2018_06_29.zip detect.tflite\n'
+                '       사람 감지 없이 실행하려면: python3 rvd_pi.py --person-model ""\n')
 
     def _get(self, o):
         x = self.it.get_tensor(o['index']).astype(np.float32)
