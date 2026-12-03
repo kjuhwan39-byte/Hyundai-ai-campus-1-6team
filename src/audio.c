@@ -1,0 +1,172 @@
+/* audio.c — 마이크 */
+#include "common.h"
+#include "config.h"
+#include "audio.h"
+
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#define MIC_RATE 16000
+#define MIC_BLOCK 800                /* 16000Hz × 0.05초 */
+
+static char g_calib_file[PATH_MAX + 32] = "mic_calib.json";
+
+void audio_set_calib_path(const char *path) { snprintf(g_calib_file, sizeof g_calib_file, "%s", path); }
+const char *audio_calib_path(void) { return g_calib_file; }
+
+double mic_db(Mic *mc)
+{
+    pthread_mutex_lock(&mc->m);
+    double v = mc->db;
+    pthread_mutex_unlock(&mc->m);
+    return v;
+}
+
+int mic_baseline(Mic *mc, double *out)
+{
+    pthread_mutex_lock(&mc->m);
+    int has = mc->has_baseline;
+    if (has) *out = mc->baseline;
+    pthread_mutex_unlock(&mc->m);
+    return has;
+}
+
+int mic_ok(Mic *mc) { return atomic_load(&mc->ok); }
+void mic_track_baseline(Mic *mc, int on) { atomic_store(&mc->track_baseline, on); }
+
+static void *mic_loop(void *arg)
+{
+    Mic *mc = arg;
+    unsigned char buf[MIC_BLOCK * 2];
+    while (!stopping()) {
+        size_t got = 0;
+        while (got < sizeof buf) {
+            ssize_t n = read(mc->out_fd, buf + got, sizeof buf - got);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) break;
+            got += n;
+        }
+        if (got < sizeof buf) {
+            if (stopping()) return NULL;
+            char err[1024];
+            ssize_t n = read(mc->err_fd, err, sizeof err - 1);
+            err[n > 0 ? n : 0] = '\0';
+            char *e = strip(err);
+            log_msg("[마이크] 녹음 중단 — %s", *e ? e : "장치 확인 필요 (arecord -l)");
+            atomic_store(&mc->ok, 0);
+            return NULL;
+        }
+        atomic_store(&mc->ok, 1);
+        double sum = 0;
+        for (int i = 0; i < MIC_BLOCK; i++) {
+            int16_t s = (int16_t)(buf[2 * i] | (buf[2 * i + 1] << 8));
+            sum += (double)s * s;
+        }
+        double rms = sqrt(sum / MIC_BLOCK) + 1e-9;
+        double db = 20 * log10(rms / 32768);
+        pthread_mutex_lock(&mc->m);
+        mc->db = db;
+        if (atomic_load(&mc->track_baseline)) {     /* 평상시 주변 소음 수준 기억 */
+            mc->baseline = mc->has_baseline ? 0.98 * mc->baseline + 0.02 * db : db;
+            mc->has_baseline = 1;
+        }
+        pthread_mutex_unlock(&mc->m);
+    }
+    return NULL;
+}
+
+void mic_start(Mic *mc, const char *device)
+{
+    pthread_mutex_init(&mc->m, NULL);
+    mc->db = -100.0;
+    mc->has_baseline = 0;
+    mc->pid = -1;
+    atomic_store(&mc->ok, 0);
+    atomic_store(&mc->track_baseline, 1);
+    int po[2], pe[2];
+    if (pipe2(po, O_CLOEXEC) < 0 || pipe2(pe, O_CLOEXEC) < 0) {
+        log_msg("[마이크] 파이프 생성 실패");
+        return;
+    }
+    char rate[16];
+    snprintf(rate, sizeof rate, "%d", MIC_RATE);
+    char *argv[12];
+    int i = 0;
+    argv[i++] = "arecord"; argv[i++] = "-q"; argv[i++] = "-f"; argv[i++] = "S16_LE";
+    argv[i++] = "-c"; argv[i++] = "1"; argv[i++] = "-r"; argv[i++] = rate;
+    argv[i++] = "-t"; argv[i++] = "raw";
+    if (device) { argv[i++] = "-D"; argv[i++] = (char *)device; }
+    argv[i] = NULL;
+    pid_t pid = spawn(argv, po[1], pe[1], 1);
+    close(po[1]);
+    close(pe[1]);
+    if (pid < 0) {
+        close(po[0]);
+        close(pe[0]);
+        log_msg("[마이크] arecord 없음 — sudo apt install alsa-utils");
+        return;
+    }
+    mc->pid = pid;
+    mc->out_fd = po[0];
+    mc->err_fd = pe[0];
+    log_msg("[마이크] 장치: %s", device ? device : "기본 장치");
+    start_thread(mic_loop, mc);
+}
+
+void mic_stop(Mic *mc)
+{
+    if (mc->pid > 0) kill(mc->pid, SIGTERM);
+}
+
+char *mic_device_default(void)
+{
+    static char dev[32];
+    char out[8192];
+    char *argv[] = {"arecord", "-l", NULL};
+    if (run_capture(argv, out, sizeof out, 3) < 0) return NULL;
+    for (char *line = strtok(out, "\n"); line; line = strtok(NULL, "\n")) {
+        int card;
+        if (strncmp(line, "card ", 5) != 0 || sscanf(line + 5, "%d:", &card) != 1) continue;
+        if (strstr(line, SPEAKER_CARD)) continue;
+        for (char *p = strstr(line, "device "); p; p = strstr(p + 1, "device ")) {
+            int devn;
+            if (isdigit((unsigned char)p[7]) && sscanf(p + 7, "%d", &devn) == 1) {
+                snprintf(dev, sizeof dev, "plughw:%d,%d", card, devn);
+                return dev;
+            }
+        }
+    }
+    return NULL;
+}
+
+double load_mic_db_voice(void)
+{
+    FILE *f = fopen(g_calib_file, "r");
+    if (f) {
+        char buf[4096];
+        size_t n = fread(buf, 1, sizeof buf - 1, f);
+        fclose(f);
+        buf[n] = '\0';
+        char *p = strstr(buf, "\"mic_db_voice\"");
+        if (p && (p = strchr(p, ':'))) {
+            char *end;
+            double v = strtod(p + 1, &end);
+            if (end != p + 1) {
+                char *base = strrchr(g_calib_file, '/');
+                log_msg("[마이크] 음성 재생 중 기준 %.1f dBFS (보정값 %s)", v, base ? base + 1 : g_calib_file);
+                return v;
+            }
+        }
+    }
+    log_msg("[마이크] 음성 재생 중 기준 %.1f dBFS (기본값 — './piB_main --calibrate' 로 한 번 보정 권장)",
+            MIC_DB_VOICE_DEFAULT);
+    return MIC_DB_VOICE_DEFAULT;
+}

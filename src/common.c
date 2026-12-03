@@ -1,0 +1,182 @@
+/* common.c — 공통 도구 구현 */
+#include "common.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
+#include <ctype.h>
+#include <time.h>
+#include <unistd.h>
+#include <sys/wait.h>
+
+atomic_int g_stop = 0;
+volatile sig_atomic_t g_sigint = 0;
+pthread_mutex_t g_out = PTHREAD_MUTEX_INITIALIZER;
+
+int stopping(void) { return atomic_load(&g_stop) || g_sigint; }
+
+double mono(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec + ts.tv_nsec / 1e9;
+}
+
+void sleep_s(double s)
+{
+    if (s <= 0) return;
+    struct timespec ts = {(time_t)s, (long)((s - (time_t)s) * 1e9)};
+    while (nanosleep(&ts, &ts) == -1 && errno == EINTR) {}
+}
+
+void log_msg(const char *fmt, ...)
+{
+    char msg[2048], ts[16];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof msg, fmt, ap);
+    va_end(ap);
+    time_t t = time(NULL);
+    struct tm tm;
+    localtime_r(&t, &tm);
+    strftime(ts, sizeof ts, "%H:%M:%S", &tm);
+    pthread_mutex_lock(&g_out);
+    printf("[%s] %s\n", ts, msg);
+    fflush(stdout);
+    pthread_mutex_unlock(&g_out);
+}
+
+char *strip(char *s)
+{
+    while (*s && isspace((unsigned char)*s)) s++;
+    char *e = s + strlen(s);
+    while (e > s && isspace((unsigned char)e[-1])) *--e = '\0';
+    return s;
+}
+
+void start_thread(void *(*fn)(void *), void *arg)
+{
+    pthread_t th;
+    if (pthread_create(&th, NULL, fn, arg) == 0)
+        pthread_detach(th);
+    else
+        log_msg("[오류] 스레드 생성 실패");
+}
+
+/* ---------------- Event ---------------- */
+void ev_init(Event *e)
+{
+    pthread_condattr_t a;
+    pthread_condattr_init(&a);
+    pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
+    pthread_cond_init(&e->c, &a);
+    pthread_mutex_init(&e->m, NULL);
+    e->flag = 0;
+}
+
+void ev_set(Event *e)   { pthread_mutex_lock(&e->m); e->flag = 1; pthread_cond_broadcast(&e->c); pthread_mutex_unlock(&e->m); }
+void ev_clear(Event *e) { pthread_mutex_lock(&e->m); e->flag = 0; pthread_mutex_unlock(&e->m); }
+
+int ev_wait(Event *e, double timeout)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    long ns = ts.tv_nsec + (long)((timeout - (long)timeout) * 1e9);
+    ts.tv_sec += (time_t)timeout + ns / 1000000000L;
+    ts.tv_nsec = ns % 1000000000L;
+    pthread_mutex_lock(&e->m);
+    while (!e->flag)
+        if (pthread_cond_timedwait(&e->c, &e->m, &ts) == ETIMEDOUT) break;
+    int r = e->flag;
+    pthread_mutex_unlock(&e->m);
+    return r;
+}
+
+/* ---------------- 외부 프로그램 실행 ---------------- */
+/* 성공 시 pid, 실패 시 -1 (errno 설정). out/err 가 -1 이면 /dev/null */
+pid_t spawn(char *const argv[], int out_fd, int err_fd, int new_session)
+{
+    int ep[2];
+    if (pipe2(ep, O_CLOEXEC) < 0) return -1;
+    pid_t pid = fork();
+    if (pid < 0) { close(ep[0]); close(ep[1]); return -1; }
+    if (pid == 0) {
+        if (new_session) setsid();          /* Ctrl+C가 arecord까지 죽이지 않게 */
+        signal(SIGINT, SIG_DFL);
+        signal(SIGPIPE, SIG_DFL);
+        int dn = open("/dev/null", O_RDWR);
+        dup2(dn, 0);
+        dup2(out_fd >= 0 ? out_fd : dn, 1);
+        dup2(err_fd >= 0 ? err_fd : dn, 2);
+        execvp(argv[0], argv);
+        int er = errno;
+        if (write(ep[1], &er, sizeof er) < 0) {}
+        _exit(127);
+    }
+    close(ep[1]);
+    int er = 0;
+    ssize_t n;
+    while ((n = read(ep[0], &er, sizeof er)) < 0 && errno == EINTR) {}
+    close(ep[0]);
+    if (n > 0) {                             /* exec 실패 (프로그램 없음 등) */
+        waitpid(pid, NULL, 0);
+        errno = er;
+        return -1;
+    }
+    return pid;
+}
+
+/* 실행 후 표준출력을 buf 로 받음 (timeout 초 넘으면 강제 종료). 종료코드 또는 -1 */
+int run_capture(char *const argv[], char *buf, size_t size, double timeout)
+{
+    int p[2];
+    if (pipe2(p, O_CLOEXEC) < 0) return -1;
+    pid_t pid = spawn(argv, p[1], -1, 0);
+    close(p[1]);
+    if (pid < 0) { close(p[0]); return -1; }
+    size_t len = 0;
+    double t0 = mono();
+    for (;;) {
+        double left = timeout - (mono() - t0);
+        if (left <= 0) { kill(pid, SIGKILL); break; }
+        struct pollfd pf = {p[0], POLLIN, 0};
+        int r = poll(&pf, 1, (int)(left * 1000) + 1);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) continue;
+        char tmp[1024];
+        ssize_t n = read(p[0], tmp, sizeof tmp);
+        if (n <= 0) break;
+        if (buf && len + 1 < size) {
+            size_t c = (size_t)n < size - 1 - len ? (size_t)n : size - 1 - len;
+            memcpy(buf + len, tmp, c);
+            len += c;
+        }
+    }
+    if (buf && size) buf[len] = '\0';
+    close(p[0]);
+    int st = 0;
+    waitpid(pid, &st, 0);
+    return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+}
+
+int proc_running(Proc *p)
+{
+    if (!p || p->pid <= 0 || p->done) return 0;
+    int st;
+    pid_t r = waitpid(p->pid, &st, WNOHANG);
+    if (r == 0) return 1;
+    p->done = 1;
+    return 0;
+}
+
+void proc_terminate(Proc *p)
+{
+    if (proc_running(p)) {
+        kill(p->pid, SIGTERM);
+        waitpid(p->pid, NULL, 0);
+        p->done = 1;
+    }
+}
