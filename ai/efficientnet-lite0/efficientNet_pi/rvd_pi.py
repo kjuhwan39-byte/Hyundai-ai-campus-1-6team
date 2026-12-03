@@ -14,7 +14,7 @@
 
 오탐 방지 (둘 중 하나라도 걸리면 폭력 모델을 돌리지 않고 0)
   1) 움직임이 거의 없을 때            --motion-min (기본 3.0, 0이면 끔)
-  2) 화면의 사람이 기준보다 적을 때   --min-persons (기본 2명) / --person-model (기본 efficientdet_lite0.tflite, ""이면 끔)
+  2) 화면에 사람이 없을 때            --person-model (기본 efficientdet_lite0.tflite, ""이면 끔)
 
 사람 감지 모델 받기 (이 파일과 같은 폴더에서, 한 번만)
   wget -O efficientdet_lite0.tflite https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/int8/1/efficientdet_lite0.tflite
@@ -70,8 +70,6 @@ ap.add_argument('--motion-min', type=float, default=3.0,
 ap.add_argument('--person-model', default='efficientdet_lite0.tflite',
                 help='사람 감지 TFLite 모델 (COCO 물체 감지). 사람이 없으면 폭력 판단 없이 0. 빈 값("")이면 끔')
 ap.add_argument('--person-score', type=float, default=0.4, help='이 점수 이상인 감지만 사람으로 인정')
-ap.add_argument('--min-persons', type=int, default=2,
-                help='화면에 사람이 이 수보다 적으면 폭력 판단 없이 0 (기본 2명. 1로 하면 사람이 있기만 하면 판단)')
 args = ap.parse_args()
 
 
@@ -115,18 +113,8 @@ class PersonDetector:
         self.i, self.dtype = d['index'], d['dtype']
         self.h, self.w = int(d['shape'][1]), int(d['shape'][2])
         self.outs = self.it.get_output_details()
-        shapes = [tuple(int(v) for v in o['shape']) for o in self.outs]
-        n_box = [s for s in shapes if len(s) == 3 and s[-1] == 4]
-        n_vec = [s for s in shapes if len(s) == 2 and n_box and s[-1] == n_box[0][1]]
-        if not n_box or len(n_vec) < 2:
-            raise SystemExit(
-                '\n[오류] 이 사람 감지 모델은 후처리(NMS)가 포함되지 않은 모델입니다.\n'
-                f'       출력 형식: {shapes}\n'
-                '       rvd_pi.py에는 "상자, 클래스, 점수, 개수" 4개를 바로 내는 모델이 필요합니다. 아래 중 하나를 받으세요.\n'
-                '       wget -O efficientdet_lite0.tflite https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/int8/1/efficientdet_lite0.tflite\n'
-                '       (또는) wget https://storage.googleapis.com/download.tensorflow.org/models/tflite/coco_ssd_mobilenet_v1_1.0_quant_2018_06_29.zip'
-                ' && unzip coco_ssd_mobilenet_v1_1.0_quant_2018_06_29.zip detect.tflite\n'
-                '       사람 감지 없이 실행하려면: python3 rvd_pi.py --person-model ""\n')
+        if len(self.outs) < 3:
+            raise ValueError('물체 감지 모델이 아닌 것 같습니다 (출력이 4개인 모델이 필요)')
 
     def _get(self, o):
         x = self.it.get_tensor(o['index']).astype(np.float32)
@@ -263,15 +251,13 @@ def infer_loop(backbone, lstm, detector):
         gate, persons, boxes, p = '', None, [], None
         if args.motion_min > 0 and motion < args.motion_min:
             gate = 'still'
-        # 2) 사람이 기준(--min-persons)보다 적으면 → 0 (1초 중 가운데와 마지막 프레임 중 더 많이 보인 쪽 기준)
+        # 2) 사람이 없으면 → 0 (1초 중 가운데 프레임과 마지막 프레임에서 확인)
         elif detector is not None:
             found = [detector.detect(clip[k]) for k in (FRAMES // 2, FRAMES - 1)]
             boxes = max((b for b, _ in found), key=len)
             persons = len(boxes)
             if persons == 0:
                 gate = 'no_person'
-            elif persons < args.min_persons:
-                gate = 'few_persons'
         # 3) 둘 다 통과했을 때만 폭력 모델 실행
         if not gate:
             feats = np.concatenate([backbone(prep_frame(f)[np.newaxis]) for f in clip])   # (10, 1280)
@@ -288,7 +274,7 @@ def infer_loop(backbone, lstm, detector):
             state['seq'] += 1
             state_cond.notify_all()
 
-        reason = {'still': '(정지→0)', 'no_person': '(사람 없음→0)', 'few_persons': f'({persons}명→0)', '': ''}[gate]
+        reason = {'still': '(정지→0)', 'no_person': '(사람 없음→0)', '': ''}[gate]
         this = '  -  ' if p is None else f'{p:.3f}'
         who = '-' if persons is None else str(persons)
         print(f'{now}  {v}  평균 {avg:.3f}  이번 {this}  움직임 {motion:5.1f}  사람 {who:>2} {reason:12s} ({ms} ms)'
@@ -313,8 +299,7 @@ es.onmessage=e=>{const r=JSON.parse(e.data);
  s.className='v'+r.violence;
  s.textContent=r.violence?'폭력 감지 (1)  '+(r.prob*100).toFixed(0)+'%':'정상 (0)  폭력 '+(r.prob*100).toFixed(0)+'%';
  d.textContent=r.time+'  처리 '+r.ms+' ms  움직임 '+r.motion+'  사람 '+(r.persons===null?'-':r.persons)
-  +(r.gate==='still'?'  (정지 → 0)':r.gate==='no_person'?'  (사람 없음 → 0)'
-   :r.gate==='few_persons'?'  ('+r.persons+'명 → 0)':'');};
+  +(r.gate==='still'?'  (정지 → 0)':r.gate==='no_person'?'  (사람 없음 → 0)':'');};
 es.onerror=()=>{s.textContent='연결 끊김 - 재연결 중...';s.className='v0'};
 </script></body></html>"""
 
@@ -422,7 +407,7 @@ def main():
             detector = PersonDetector(path)
             t0 = time.perf_counter()
             detector.detect(np.zeros((args.height, args.width, 3), np.uint8))
-            print(f'사람 감지 켜짐: {os.path.basename(path)} (1장 {int((time.perf_counter() - t0) * 1000)} ms), 사람 {args.min_persons}명 이상일 때만 판단', flush=True)
+            print(f'사람 감지 켜짐: {os.path.basename(path)} (1장 {int((time.perf_counter() - t0) * 1000)} ms)', flush=True)
         else:
             print(f'[주의] 사람 감지 모델이 없어서 사람 감지를 끕니다: {path}', flush=True)
 
