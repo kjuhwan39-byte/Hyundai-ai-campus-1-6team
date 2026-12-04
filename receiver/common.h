@@ -1,0 +1,51 @@
+/*
+ * common.h — 모든 모듈이 같이 쓰는 도구
+ *   종료 신호, 시간, 로그, 스레드, Event(threading.Event), 외부 프로그램 실행(Proc)
+ * 각 .c 파일은 이 헤더를 가장 먼저 include 할 것 (_GNU_SOURCE 때문)
+ */
+#ifndef PIB_COMMON_H
+#define PIB_COMMON_H
+
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include <pthread.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <stddef.h>
+#include <sys/types.h>
+
+/* 종료 신호 — 모든 스레드가 보고 조용히 끝남 */
+extern atomic_int g_stop;
+extern volatile sig_atomic_t g_sigint;   /* Ctrl+C */
+extern pthread_mutex_t g_out;            /* 화면 출력 잠금 */
+
+int stopping(void);
+double mono(void);                        /* 단조 시계(초) */
+void sleep_s(double s);
+void log_msg(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+char *strip(char *s);
+void start_thread(void *(*fn)(void *), void *arg);
+
+/* threading.Event 와 같은 것 */
+typedef struct {
+    pthread_mutex_t m;
+    pthread_cond_t c;
+    int flag;
+} Event;
+
+void ev_init(Event *e);
+void ev_set(Event *e);
+void ev_clear(Event *e);
+int ev_wait(Event *e, double timeout);
+
+/* 외부 프로그램 실행 (subprocess 대신) */
+pid_t spawn(char *const argv[], int out_fd, int err_fd, int new_session);
+int run_capture(char *const argv[], char *buf, size_t size, double timeout);
+
+/* 백그라운드 프로세스 (Popen 대신) */
+typedef struct { pid_t pid; int done; } Proc;
+int proc_running(Proc *p);
+void proc_terminate(Proc *p);
+
+#endif

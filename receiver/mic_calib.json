@@ -1,0 +1,10 @@
+{
+  "mic_db_voice": -43.0,
+  "speaker_sustained": -54.5,
+  "speaker_peak": -49.2,
+  "baseline": -61.0,
+  "volume": 80,
+  "voice": "voice_ko.wav",
+  "knocks_during_voice": 0,
+  "date": "2026-11-30 15:43"
+}
