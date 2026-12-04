@@ -8,6 +8,12 @@
  *   - 다른 스레드는 상태 · ESP32 · LCD 를 직접 건드리지 않고 이벤트만 넣음
  *   - "상태 바꾸기 + 그 상태에 맞는 명령 전송"이 한 스레드 안에서 차례로 일어나므로
  *     비상 처리('w' 재전송) 도중에 다른 스레드의 'e' 가 끼어들 수 없음
+ *
+ * ESP32 명령 (serial_bridge 의 명령 큐 + 쓰기 스레드):
+ *   - esp_send() 는 큐에 넣고 바로 돌아옴. w / e 의 전송 · 응답 확인 · 재전송은 쓰기 스레드가 처리
+ *   - 결과(응답 확인 / 실패 / 재연결)는 EV_ESP_OK · EV_ESP_FAIL · EV_ESP_RECONNECT 이벤트로 돌아옴
+ *   - 비상 해제는 ESP32가 해제를 확인한 뒤에만 IDLE 로 (전송 실패 시 piB만 평상시가 되는 일 방지)
+ *   - 비상 명령은 ESP32가 확인할 때까지 계속 다시 요청
  */
 #include "common.h"
 #include "config.h"
@@ -31,7 +37,11 @@ enum { CONF_NONE, CONF_VOICE, CONF_KNOCK };
 enum {
     EV_DANGER,      /* 위험 의심 (piA '1', 키보드 t) */
     EV_RELEASE,     /* 비상 해제 요청 (키보드 e) */
+    EV_FORCE_RELEASE, /* ESP32 확인 없이 강제 해제 (키보드 E) — ESP32가 없거나 응답 문장이 다를 때의 비상 수단 */
     EV_ESP_CMD,     /* ESP32로 보낼 수동 명령 (키보드 1~5/u/d/s/r/l/f/c ...) — arg 에 명령 */
+    EV_ESP_OK,      /* ESP32가 w / e 처리를 응답함 — arg 에 명령 (serial_bridge 쓰기 스레드가 넣음) */
+    EV_ESP_FAIL,    /* w / e 재전송까지 했지만 응답 없음 — arg 에 명령 */
+    EV_ESP_RECONNECT, /* ESP32 USB 재연결 (ESP32가 재부팅돼 비상 상태를 잊었을 수 있음) */
     EV_QUIT,        /* 종료 (키보드 q) */
 };
 
@@ -56,6 +66,9 @@ static struct {
     int running;                /* owner 스레드만 읽고 씀 */
     double emerg_t0;            /* 비상 표시 시작 시각 (층 조회 15초 제한용) */
     double next_redraw;         /* 비상 중 다음 LCD 다시 그리기 시각 */
+    int w_acked;                /* 이번 비상에서 ESP32가 w 를 확인했는지 */
+    int w_inflight;             /* w 요청을 보내고 결과(OK/FAIL)를 기다리는 중 — 중복 요청 방지 */
+    int release_pending;        /* e 를 보내고 ESP32 확인을 기다리는 중 (아직 EMERGENCY) */
 } A;
 
 /* ---------------- 상태 변경 (유일한 창구) ---------------- */
@@ -79,12 +92,20 @@ static int fsm_set(int to, const char *why)
 /* receiver 가 0→1 을 보면 불러 주는 콜백 (UDP 수신 스레드에서 실행됨) */
 static void on_danger_signal(void) { evq_push(&A.events, EV_DANGER, "piA", NULL); }
 
+/* serial_bridge 가 w / e 결과, 재연결을 알려 주는 콜백 (ESP32 쓰기 · 읽기 스레드에서 실행됨) */
+static void on_esp_note(EspNote what, const char *cmd)
+{
+    int type = what == ESP_NOTE_ACK_OK ? EV_ESP_OK : what == ESP_NOTE_ACK_FAIL ? EV_ESP_FAIL : EV_ESP_RECONNECT;
+    evq_push(&A.events, type, "ESP32", cmd);
+}
+
 /* piB 터미널 입력 (키보드 스레드) — 상태 · ESP32 · LCD 를 직접 건드리지 않음 */
 static void *keyboard_loop(void *arg)
 {
     (void)arg;
     pthread_mutex_lock(&g_out);
-    printf("명령: 1~5/u/d/s/r/l/f/c → ESP32 전달 | e: 비상 해제 | t: 위험 감지 수동 발생 | q: 종료\n");
+    printf("명령: 1~5/u/d/s/r/l/f/c → ESP32 전달 | e: 비상 해제 | E: 강제 해제(ESP32 확인 없이) | "
+           "t: 위험 감지 수동 발생 | q: 종료\n");
     fflush(stdout);
     pthread_mutex_unlock(&g_out);
     char buf[256];
@@ -99,6 +120,8 @@ static void *keyboard_loop(void *arg)
             evq_push(&A.events, EV_DANGER, "키보드 t", NULL);
         else if (strcmp(cmd, "e") == 0)
             evq_push(&A.events, EV_RELEASE, "키보드", NULL);
+        else if (strcmp(cmd, "E") == 0)
+            evq_push(&A.events, EV_FORCE_RELEASE, "키보드", NULL);
         else if (strlen(cmd) >= EV_ARG_LEN)
             log_msg("[입력] 명령이 너무 김 (최대 %d글자): %s", EV_ARG_LEN - 1, cmd);
         else
@@ -109,6 +132,15 @@ static void *keyboard_loop(void *arg)
 
 /* ---------------- orchestrator 스레드: 이벤트 처리 ---------------- */
 static void handle_danger(const char *src);
+
+/* 비상 명령 요청 — 결과가 오기 전엔 다시 넣지 않음 (재전송은 serial_bridge 가 함) */
+static void request_emergency(const char *why)
+{
+    if (A.w_inflight) return;
+    A.w_inflight = 1;
+    esp_send(&A.esp, "w");
+    if (why) log_msg("%s", why);
+}
 
 /* "현재 상태 + 들어온 이벤트" → 할 일. 모든 이벤트는 여기 한 곳에서 결정 */
 static void handle_event(const EvMsg *ev)
@@ -123,12 +155,18 @@ static void handle_event(const EvMsg *ev)
 
     case EV_RELEASE:
         if (A.state == EMERGENCY) {
-            esp_send(&A.esp, "e");           /* 'e' 전송과 상태 변경을 같은 스레드가 연달아 처리 */
-            fsm_set(IDLE, "e 입력 — 비상 해제");
-            report_ready(&A.lcd);
-        } else if (A.state == IDLE) {
-            /* piB는 평상시라도 ESP32만 비상으로 남아 있을 수 있음 (piB 재시작 등) → 해제 명령은 전달 */
+            if (A.release_pending) {
+                log_msg("이미 비상 해제 요청 중 — ESP32 확인 대기");
+                break;
+            }
+            /* 바로 IDLE 로 가지 않음: ESP32가 해제를 확인(EV_ESP_OK "e")하면 그때 IDLE
+             * (ESP32는 비상 층 도착 · 문 열림 뒤에만 해제하므로, 그 전엔 e 를 무시할 수 있음) */
+            A.release_pending = 1;
             esp_send(&A.esp, "e");
+            log_msg("비상 해제 요청 → ESP32 확인 후 평상시로 복귀");
+        } else if (A.state == IDLE) {
+            /* piB는 평상시라도 ESP32만 비상으로 남아 있을 수 있음 (piB 재시작 등) → 해제 명령은 한 번 전달 */
+            esp_send_noack(&A.esp, "e");
             log_msg("평상시 상태 — ESP32에 해제 명령(e)만 전달");
         } else {
             log_msg("확인 중(ALERT)이라 해제할 비상이 없음 — 무시");
@@ -141,6 +179,59 @@ static void handle_event(const EvMsg *ev)
             break;
         }
         esp_send(&A.esp, ev->arg);           /* 비상 중 이동 명령은 ESP32가 스스로 거부함 */
+        break;
+
+    case EV_FORCE_RELEASE:                   /* 운영자 판단으로 piB만이라도 평상시로 (ESP32 확인 생략) */
+        if (A.state != EMERGENCY) {
+            log_msg("%s 상태 — 강제 해제할 비상이 없음", STATE_NAME[A.state]);
+            break;
+        }
+        esp_send_noack(&A.esp, "e");         /* 결과와 관계없이 해제 명령은 한 번 더 보냄 */
+        A.release_pending = 0;
+        fsm_set(IDLE, "E 입력 — 강제 해제 (ESP32 확인 없음)");
+        log_msg("[주의] ESP32 확인 없이 평상시로 전환 — 엘리베이터 상태(LED · 문)를 직접 확인하세요");
+        report_ready(&A.lcd);
+        break;
+
+    case EV_ESP_OK:
+        if (strcmp(ev->arg, "w") == 0) {
+            A.w_inflight = 0;
+            if (A.state == EMERGENCY) {
+                A.w_acked = 1;
+                log_msg("ESP32 비상 동작 확인");
+            }
+        } else if (strcmp(ev->arg, "e") == 0) {
+            if (A.state == EMERGENCY && A.release_pending) {
+                A.release_pending = 0;
+                fsm_set(IDLE, "ESP32 해제 확인");
+                report_ready(&A.lcd);
+            } else {
+                log_msg("ESP32 해제 응답 확인");
+            }
+        }
+        break;
+
+    case EV_ESP_FAIL:
+        if (strcmp(ev->arg, "w") == 0) A.w_inflight = 0;
+        if (A.state != EMERGENCY) {
+            log_msg("ESP32 '%s' 응답 없음 (현재 %s — 상태 유지)", ev->arg, STATE_NAME[A.state]);
+            break;
+        }
+        if (strcmp(ev->arg, "e") == 0 && A.release_pending) {
+            A.release_pending = 0;           /* piB는 비상 유지 → 두 장치 상태가 어긋나지 않음 */
+            log_msg("[주의] ESP32가 해제를 확인하지 않음 — piB는 비상 유지. "
+                    "엘리베이터가 비상 층에 도착해 문이 열린 뒤 다시 e (확인 없이 해제: E)");
+        }
+        if (!A.w_acked && !A.release_pending)     /* 비상은 ESP32가 확인할 때까지 계속 다시 요청 */
+            request_emergency("[주의] ESP32 비상 응답 없음 — 'w' 다시 요청 (응답이 올 때까지 반복)");
+        break;
+
+    case EV_ESP_RECONNECT:
+        if (A.state == EMERGENCY) {          /* 재부팅된 ESP32는 비상 상태를 잊음 → 다시 알려 줌 */
+            A.w_acked = 0;
+            if (!A.release_pending)
+                request_emergency(A.w_inflight ? NULL : "ESP32 재연결 — 비상 상태라 'w' 다시 전송");
+        }
         break;
 
     case EV_QUIT:
@@ -245,17 +336,16 @@ static void handle_danger(const char *src)
     }
 
     /* 3) 확인됨 → ESP32 비상을 가장 먼저 (LCD 등은 그 다음)
-     *    이 사이에 들어온 e / t 이벤트는 큐에서 기다렸다가, 비상 처리가 끝난 뒤 차례로 처리됨 */
+     *    'w' 는 한 번만 요청 — 전송 · 응답 확인 · 재전송은 serial_bridge 쓰기 스레드가 처리하고
+     *    결과는 EV_ESP_OK / EV_ESP_FAIL 로 돌아옴 (그동안 이 스레드는 기다리지 않음) */
     double t_conf = mono();
     fsm_set(EMERGENCY, how == CONF_VOICE ? "소리 확인" : "노크 확인");
-    esp_send(&A.esp, "w");                       /* 응답 확인 전에 즉시 1회 전송 */
-    log_msg("위험 확정 (%s) → 'w' 즉시 전송", how == CONF_VOICE ? "소리" : "노크");
-    log_msg("[타이밍] 신호 → w 전송 총 %.2f초", t_conf - t_sig);
+    A.w_acked = 0;
+    A.release_pending = 0;
+    request_emergency(NULL);
+    log_msg("위험 확정 (%s) → 'w' 전송 요청", how == CONF_VOICE ? "소리" : "노크");
+    log_msg("[타이밍] 신호 → w 요청 총 %.2f초", t_conf - t_sig);
     report_emergency(&A.lcd, esp_floor(&A.esp));
-    if (esp_send_emergency(&A.esp, 3, 1.0))      /* 응답 확인 + 없으면 재전송 */
-        log_msg("ESP32 비상 동작 확인");
-    else
-        log_msg("[주의] ESP32 비상 응답을 확인하지 못함 — 연결/출력 확인");
     A.emerg_t0 = mono();
     A.next_redraw = A.emerg_t0;                  /* 바로 한 번 층 조회 + 다시 그리기 */
     log_msg("해제하려면 e 입력");
@@ -268,7 +358,7 @@ static void emergency_tick(void)
 {
     double now = mono();
     if (now < A.next_redraw) return;
-    if (now - A.emerg_t0 < 15) esp_send(&A.esp, "f");
+    if (now - A.emerg_t0 < 15) esp_poll_floor(&A.esp);   /* 가장 낮은 우선순위 — w / e 를 늦추지 않음 */
     report_emergency(&A.lcd, esp_floor(&A.esp));
     A.next_redraw = now + 1.0;
 }
@@ -277,7 +367,7 @@ static void emergency_tick(void)
 static void shutdown_all(int in_emergency)
 {
     atomic_store(&g_stop, 1);
-    if (!in_emergency) esp_close(&A.esp);   /* 평상시엔 정지 명령 's' 후 포트 닫기 (비상 중엔 상태 유지) */
+    if (!in_emergency) esp_close(&A.esp);   /* 평상시엔 정지 명령 's' 를 다 보낸 뒤 포트 닫기 (비상 중엔 상태 유지) */
     mic_stop(&A.mic);
     report_stopped(&A.lcd);
     if (!lcd_flush(&A.lcd, 0.5))            /* LCD는 비동기 → 종료 화면이 실제로 그려질 때까지 잠깐 대기 */
@@ -298,7 +388,7 @@ void orch_init(const Args *a)
     if (!lcd_open(&A.lcd, err, sizeof err))
         log_msg("[LCD] 초기화 실패 (%s) — 터미널에 대신 표시", err);
 
-    esp_init(&A.esp, A.a.no_esp, A.a.esp_port);
+    esp_init(&A.esp, A.a.no_esp, A.a.esp_port, on_esp_note);
 
     make_beep(BEEP_WAV);
     set_speaker_volume(A.a.volume);

@@ -1,5 +1,16 @@
-/* serial_bridge.c — ESP32 USB 시리얼 (termios 115200bps) */
+/*
+ * serial_bridge.c — ESP32 USB 시리얼 (termios 115200bps)
+ *
+ *   [읽기 스레드] esp_reader : ESP32 출력 한 줄씩 → 층 번호, ACK 카운터 / 끊기면 재연결
+ *   [쓰기 스레드] esp_worker : 큐에서 하나씩 꺼내 전송. w / e 는 ACK 확인 + 재전송 + 결과 알림
+ *
+ *   잠금은 역할별로 나눔 (오래 잡는 일이 있어도 다른 쪽이 기다리지 않게)
+ *     fd_m  : 시리얼 포트 열기/닫기 ↔ 쓰기
+ *     q_m   : 보내기 큐 (아주 짧게만 잡음 → esp_send() 는 절대 오래 걸리지 않음)
+ *     ack_m : 응답 카운터
+ */
 #include "common.h"
+#include "config.h"
 #include "serial_bridge.h"
 
 #include <ctype.h>
@@ -13,6 +24,8 @@
 #include <termios.h>
 #include <unistd.h>
 #include <sys/ioctl.h>
+
+/* ======================= 연결 ======================= */
 
 static int esp_find_port(Esp *e, char *out, size_t n)
 {
@@ -69,18 +82,22 @@ static int esp_open(Esp *e)
     log_msg("ESP32 연결: %s — 부팅 대기 2초", port);
     sleep_s(2);
     tcflush(fd, TCIFLUSH);
-    pthread_mutex_lock(&e->m);
+    pthread_mutex_lock(&e->fd_m);
     e->fd = fd;
-    pthread_mutex_unlock(&e->m);
+    pthread_cond_broadcast(&e->fd_c);            /* 연결을 기다리던 쓰기 스레드 깨우기 */
+    pthread_mutex_unlock(&e->fd_m);
+    int again = e->connected_once;
+    e->connected_once = 1;
+    if (again && e->notify) e->notify(ESP_NOTE_RECONNECTED, "");   /* ESP32가 재부팅됐을 수 있음 → 상위에서 판단 */
     return 1;
 }
 
 static void esp_reconnect(Esp *e)
 {
-    pthread_mutex_lock(&e->m);
+    pthread_mutex_lock(&e->fd_m);
     if (e->fd >= 0) close(e->fd);
     e->fd = -1;
-    pthread_mutex_unlock(&e->m);
+    pthread_mutex_unlock(&e->fd_m);
     log_msg("[ESP] 연결 대기 중... (USB 케이블 확인)");
     while (!stopping()) {
         if (esp_open(e)) {
@@ -90,6 +107,8 @@ static void esp_reconnect(Esp *e)
         sleep_s(1);
     }
 }
+
+/* ======================= 읽기 (ESP32 → piB) ======================= */
 
 /* ESP32 출력에서 층 번호 찾기: 정규식 floor\D{0,10}([1-5]) 와 같음 (대소문자 무시) */
 static int parse_floor(const char *s)
@@ -113,8 +132,17 @@ static void esp_handle_line(Esp *e, char *raw)
     pthread_mutex_unlock(&g_out);
     int fl = parse_floor(line);
     if (fl) atomic_store(&e->floor, fl);
-    if (strcasestr(line, "emergency triggered") || strcasestr(line, "already emergency"))
-        ev_set(&e->ack);
+
+    /* ACK: 깃발을 세웠다 지우는 대신 카운터를 올림 → 확인하는 쪽은 "보내기 전 값보다 커졌는가"만 봄 */
+    int is_emerg = strcasestr(line, ESP_ACK_EMERGENCY) || strcasestr(line, ESP_ACK_EMERGENCY_DUP);
+    int is_rel = strcasestr(line, ESP_ACK_RELEASE) != NULL;
+    if (is_emerg || is_rel) {
+        pthread_mutex_lock(&e->ack_m);
+        if (is_emerg) e->ack_emerg++;
+        if (is_rel) e->ack_release++;
+        pthread_cond_broadcast(&e->ack_c);
+        pthread_mutex_unlock(&e->ack_m);
+    }
 }
 
 static void *esp_reader(void *arg)
@@ -124,9 +152,9 @@ static void *esp_reader(void *arg)
     size_t len = 0;
     double last_rx = 0;
     while (!stopping()) {
-        pthread_mutex_lock(&e->m);
+        pthread_mutex_lock(&e->fd_m);
         int fd = e->fd;
-        pthread_mutex_unlock(&e->m);
+        pthread_mutex_unlock(&e->fd_m);
         if (fd < 0) {
             esp_reconnect(e);
             len = 0;
@@ -180,32 +208,23 @@ static void *esp_reader(void *arg)
     return NULL;
 }
 
-void esp_init(Esp *e, int no_esp, const char *port)
-{
-    e->no_esp = no_esp;
-    e->port_arg = port;
-    e->fd = -1;
-    pthread_mutex_init(&e->m, NULL);
-    atomic_store(&e->floor, 0);
-    ev_init(&e->ack);
-    if (no_esp) return;
-    if (!esp_open(e))
-        log_msg("[ESP] ESP32를 찾을 수 없음 (/dev/ttyUSB*, /dev/ttyACM*) — 연결될 때까지 계속 찾음");
-    start_thread(esp_reader, e);
-}
+/* ======================= 쓰기 (piB → ESP32) — 쓰기 스레드만 호출 ======================= */
 
-int esp_send(Esp *e, const char *cmd)
+static int needs_ack(const char *cmd) { return strcmp(cmd, "w") == 0 || strcmp(cmd, "e") == 0; }
+
+/* 한 줄 쓰기. 연결이 끊겨 있으면 최대 wait 초 재연결을 기다림 (wait 0 = 기다리지 않음). 성공 1 */
+static int esp_write_line(Esp *e, const char *cmd, double wait, int quiet)
 {
-    if (e->no_esp) {
-        log_msg("[ESP 없음] '%s' 전송 생략", cmd);
-        return 0;
-    }
-    char buf[128];
+    char buf[ESP_CMD_LEN + 2];
     int n = snprintf(buf, sizeof buf, "%s\n", cmd);
-    pthread_mutex_lock(&e->m);
+    struct timespec dl = deadline_after(wait);
+    pthread_mutex_lock(&e->fd_m);
+    while (e->fd < 0 && wait > 0 && !stopping())
+        if (pthread_cond_timedwait(&e->fd_c, &e->fd_m, &dl) == ETIMEDOUT) break;
     if (e->fd < 0) {
-        pthread_mutex_unlock(&e->m);
-        log_msg("[ESP] 연결 끊김 상태 — '%s' 전송 실패", cmd);
+        pthread_mutex_unlock(&e->fd_m);
+        if (!quiet)
+            log_msg("[ESP] 연결 끊김 상태 — '%s' 전송 못 함%s", cmd, wait > 0 ? " (재연결 대기 시간 초과)" : "");
         return 0;
     }
     int off = 0;
@@ -215,51 +234,194 @@ int esp_send(Esp *e, const char *cmd)
         if (w > 0) { off += w; continue; }
         if (w < 0 && errno != EAGAIN && errno != EINTR) {
             int er = errno;
-            pthread_mutex_unlock(&e->m);
-            log_msg("[ESP] '%s' 전송 실패: %s", cmd, strerror(er));
+            pthread_mutex_unlock(&e->fd_m);
+            if (!quiet) log_msg("[ESP] '%s' 전송 실패: %s", cmd, strerror(er));
             return 0;
         }
-        double left = 0.5 - (mono() - t0);           /* 쓰기 제한시간 0.5초 */
+        double left = ESP_WRITE_TIMEOUT - (mono() - t0);
         if (left <= 0) {
-            pthread_mutex_unlock(&e->m);
-            log_msg("[ESP] '%s' 전송 실패: 시간 초과", cmd);
+            pthread_mutex_unlock(&e->fd_m);
+            if (!quiet) log_msg("[ESP] '%s' 전송 실패: 시간 초과", cmd);
             return 0;
         }
         struct pollfd pf = {e->fd, POLLOUT, 0};
         poll(&pf, 1, (int)(left * 1000) + 1);
     }
-    pthread_mutex_unlock(&e->m);
+    pthread_mutex_unlock(&e->fd_m);
     return 1;
 }
 
-/* 'w' 전송 후 ESP32 응답 확인, 없으면 재전송 (중복 비상은 ESP32가 무시하므로 안전) */
-int esp_send_emergency(Esp *e, int retries, double wait)
+static unsigned long ack_count(Esp *e, int release)
 {
-    if (e->no_esp) {
-        esp_send(e, "w");
-        return 0;
-    }
+    pthread_mutex_lock(&e->ack_m);
+    unsigned long v = release ? e->ack_release : e->ack_emerg;
+    pthread_mutex_unlock(&e->ack_m);
+    return v;
+}
+
+/* 카운터가 base 보다 커질 때까지 최대 timeout 초 대기 */
+static int ack_wait(Esp *e, int release, unsigned long base, double timeout)
+{
+    struct timespec dl = deadline_after(timeout);
+    pthread_mutex_lock(&e->ack_m);
+    while ((release ? e->ack_release : e->ack_emerg) == base && !atomic_load(&e->closing))
+        if (pthread_cond_timedwait(&e->ack_c, &e->ack_m, &dl) == ETIMEDOUT) break;
+    int got = (release ? e->ack_release : e->ack_emerg) != base;
+    pthread_mutex_unlock(&e->ack_m);
+    return got;
+}
+
+/* w / e : 전송 → ACK 확인 → 없으면 재전송 (최대 ESP_ACK_TRIES 번) → 결과 알림 */
+static void esp_send_with_ack(Esp *e, const char *cmd)
+{
+    int release = cmd[0] == 'e';
+    const char *what = release ? "해제" : "비상";
+    unsigned long base = ack_count(e, release);   /* 보내기 "전" 값 — 이후 늘어난 응답만 인정 */
     double t0 = mono();
-    for (int i = 0; i < retries; i++) {
-        ev_clear(&e->ack);
-        esp_send(e, "w");
-        log_msg("ESP32에 'w' 전송 (%d회)", i + 1);
-        if (ev_wait(&e->ack, wait)) {
-            log_msg("[타이밍] w 전송 → ESP32 응답까지 %.0fms", (mono() - t0) * 1000);
-            return 1;
+    for (int i = 1; i <= ESP_ACK_TRIES; i++) {
+        if (!esp_write_line(e, cmd, ESP_RECONNECT_WAIT, 0)) break;   /* 끊겨 있으면 재연결을 잠시 기다렸다 보냄 */
+        double ts = mono();
+        log_msg("[ESP] '%s'(%s) 전송 (%d회)", cmd, what, i);
+        int got = ack_wait(e, release, base, ESP_ACK_TIMEOUT);
+        if (!got && atomic_load(&e->closing)) return;                    /* 종료 중 — 기다리지 않고 끝냄 (알림 없음) */
+        if (got) {
+            log_msg("[ESP][타이밍] '%s' 응답 확인 — 마지막 전송부터 %.0fms (요청부터 %.0fms, %d회 전송)",
+                    cmd, (mono() - ts) * 1000, (mono() - t0) * 1000, i);
+            if (e->notify) e->notify(ESP_NOTE_ACK_OK, cmd);
+            return;
         }
     }
-    return 0;
+    log_msg("[ESP][주의] '%s'(%s) 응답을 확인하지 못함 (요청부터 %.1f초)", cmd, what, mono() - t0);
+    if (e->notify) e->notify(ESP_NOTE_ACK_FAIL, cmd);
+}
+
+/* 쓰기 스레드: 명령 큐(FIFO) 먼저, 비어 있을 때만 층 조회 */
+static void *esp_worker(void *arg)
+{
+    Esp *e = arg;
+    for (;;) {
+        char cmd[ESP_CMD_LEN];
+        int is_poll = 0, ack = 0;
+        pthread_mutex_lock(&e->q_m);
+        while (!e->q_n && !e->floor_poll)
+            pthread_cond_wait(&e->q_c, &e->q_m);
+        if (e->q_n) {                                      /* 우선순위 1: 명령 큐 (넣은 순서대로) */
+            memcpy(cmd, e->q[e->q_head].cmd, sizeof cmd);
+            ack = e->q[e->q_head].ack;
+            e->q_head = (e->q_head + 1) % ESP_QUEUE_CAP;
+            e->q_n--;
+        } else {                                           /* 우선순위 2: 층 조회 */
+            snprintf(cmd, sizeof cmd, "f");
+            e->floor_poll = 0;
+            is_poll = 1;
+        }
+        e->busy = 1;
+        pthread_mutex_unlock(&e->q_m);
+
+        if (ack)
+            esp_send_with_ack(e, cmd);
+        else
+            esp_write_line(e, cmd, 0, is_poll);            /* 일반 명령은 끊겨 있으면 버림 (층 조회는 조용히) */
+
+        pthread_mutex_lock(&e->q_m);
+        e->busy = 0;
+        pthread_cond_broadcast(&e->q_c);                   /* esp_flush() 로 기다리는 쪽 깨우기 */
+        pthread_mutex_unlock(&e->q_m);
+    }
+    return NULL;
+}
+
+/* ======================= 공개 함수 ======================= */
+
+void esp_init(Esp *e, int no_esp, const char *port, esp_notify_cb notify)
+{
+    e->no_esp = no_esp;
+    e->port_arg = port;
+    e->notify = notify;
+    e->fd = -1;
+    e->connected_once = 0;
+    pthread_mutex_init(&e->fd_m, NULL);
+    pthread_mutex_init(&e->q_m, NULL);
+    pthread_mutex_init(&e->ack_m, NULL);
+    cond_init_mono(&e->fd_c);
+    cond_init_mono(&e->q_c);
+    cond_init_mono(&e->ack_c);
+    e->q_head = e->q_n = e->floor_poll = e->busy = 0;
+    e->ack_emerg = e->ack_release = 0;
+    atomic_store(&e->closing, 0);
+    atomic_store(&e->floor, 0);
+    if (no_esp) return;
+    if (!esp_open(e))
+        log_msg("[ESP] ESP32를 찾을 수 없음 (/dev/ttyUSB*, /dev/ttyACM*) — 연결될 때까지 계속 찾음");
+    start_thread(esp_reader, e);
+    start_thread(esp_worker, e);
+}
+
+static int esp_enqueue(Esp *e, const char *cmd, int ack)
+{
+    if (e->no_esp) {
+        log_msg("[ESP 없음] '%s' 전송 생략%s", cmd, ack ? " — 응답 받은 것으로 처리" : "");
+        if (ack && e->notify) e->notify(ESP_NOTE_ACK_OK, cmd);   /* --no-esp 로 흐름 시험 가능하게 */
+        return 1;
+    }
+    if (strlen(cmd) >= ESP_CMD_LEN) {
+        log_msg("[ESP] 명령이 너무 김: %s", cmd);
+        return 0;
+    }
+    pthread_mutex_lock(&e->q_m);
+    if (e->q_n == ESP_QUEUE_CAP) {
+        pthread_mutex_unlock(&e->q_m);
+        log_msg("[ESP][주의] 명령 큐가 가득 참 — '%s' 버림", cmd);
+        if (ack && e->notify) e->notify(ESP_NOTE_ACK_FAIL, cmd);
+        return 0;
+    }
+    int i = (e->q_head + e->q_n) % ESP_QUEUE_CAP;
+    snprintf(e->q[i].cmd, ESP_CMD_LEN, "%s", cmd);
+    e->q[i].ack = ack;
+    e->q_n++;
+    pthread_cond_broadcast(&e->q_c);
+    pthread_mutex_unlock(&e->q_m);
+    return 1;
+}
+
+int esp_send(Esp *e, const char *cmd)       { return esp_enqueue(e, cmd, needs_ack(cmd)); }
+int esp_send_noack(Esp *e, const char *cmd) { return esp_enqueue(e, cmd, 0); }
+
+void esp_poll_floor(Esp *e)
+{
+    if (e->no_esp) return;
+    pthread_mutex_lock(&e->q_m);
+    e->floor_poll = 1;                                     /* 이미 요청돼 있으면 그대로 (합침) */
+    pthread_cond_broadcast(&e->q_c);
+    pthread_mutex_unlock(&e->q_m);
 }
 
 int esp_floor(Esp *e) { return atomic_load(&e->floor); }
 
+int esp_flush(Esp *e, double timeout)
+{
+    if (e->no_esp) return 1;
+    struct timespec dl = deadline_after(timeout);
+    pthread_mutex_lock(&e->q_m);
+    while (e->q_n || e->floor_poll || e->busy)
+        if (pthread_cond_timedwait(&e->q_c, &e->q_m, &dl) == ETIMEDOUT) break;
+    int done = !e->q_n && !e->floor_poll && !e->busy;
+    pthread_mutex_unlock(&e->q_m);
+    return done;
+}
+
 void esp_close(Esp *e)
 {
     if (e->no_esp) return;
+    pthread_mutex_lock(&e->ack_m);
+    atomic_store(&e->closing, 1);                        /* 진행 중인 w / e 응답 대기를 끝내고 's' 를 바로 보내게 */
+    pthread_cond_broadcast(&e->ack_c);
+    pthread_mutex_unlock(&e->ack_m);
     esp_send(e, "s");
-    pthread_mutex_lock(&e->m);
+    if (!esp_flush(e, 1.0))
+        log_msg("[ESP] 종료 전 남은 명령을 다 보내지 못함");
+    pthread_mutex_lock(&e->fd_m);
     if (e->fd >= 0) close(e->fd);
     e->fd = -1;
-    pthread_mutex_unlock(&e->m);
+    pthread_mutex_unlock(&e->fd_m);
 }
