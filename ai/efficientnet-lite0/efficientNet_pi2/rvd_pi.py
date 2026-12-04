@@ -2,7 +2,7 @@
 """
 라즈베리파이 실시간 폭력 감지 (카메라 모듈 → TFLite 모델 → WiFi로 노트북에 결과 전송)
 
-  - 1초마다 10장(0.1초 간격)을 모아 폭력 여부를 판단합니다. (학습과 같은 방식)
+  - 0.1초 간격 10장(최근 1초)을 보고 폭력 여부를 판단합니다. (학습과 같은 방식, 0.5초마다 갱신)
   - 결과는 폭력이면 1, 아니면 0으로 내보냅니다.
   - 노트북 브라우저에서 http://<라즈베리파이 IP>:8000 으로 자막이 들어간 영상과 결과를 봅니다.
 
@@ -11,6 +11,11 @@
   /stream    자막이 들어간 영상 (MJPEG)
   /status    최신 결과 한 번 (JSON)   예: {"violence": 1, "prob": 0.93, ...}
   /events    결과가 나올 때마다 실시간으로 전송 (Server-Sent Events)
+
+반응 속도 (기본: 0.5초마다 최근 1초를 보고 판단)
+  --hop 0.5        몇 초마다 판단할지 (작을수록 빠름, 대신 계산 횟수 증가)
+  --smooth 3       최근 몇 번의 판단을 평균낼지 (작을수록 빠름, 대신 깜빡임 증가)
+  --instant 0.9    이번 판단만으로 이 확률을 넘으면 평균을 기다리지 않고 바로 1 (0이면 끔)
 
 실행
   python3 rvd_pi.py                         # 카메라 모듈 사용
@@ -51,7 +56,11 @@ ap = argparse.ArgumentParser(description='라즈베리파이 실시간 폭력 �
 ap.add_argument('--backbone', default='effnet_b0_ft_fp32.tflite', help='EfficientNet TFLite 파일 (fp32 또는 int8)')
 ap.add_argument('--lstm', default='lstm_ensemble_fp32.tflite', help='LSTM 앙상블 TFLite 파일')
 ap.add_argument('--thresh', type=float, default=0.5, help='평균 폭력 확률이 이 값 이상이면 1')
-ap.add_argument('--smooth', type=int, default=3, help='최근 몇 초의 예측을 평균낼지')
+ap.add_argument('--smooth', type=int, default=3, help='최근 몇 번의 판단을 평균낼지 (--hop 0.5면 3번 = 1.5초)')
+ap.add_argument('--hop', type=float, default=0.5,
+                help='몇 초마다 판단할지. 항상 최근 1초(10장)를 보고 판단하며, 작을수록 빨리 반응 (0.1의 배수, 기본 0.5)')
+ap.add_argument('--instant', type=float, default=0.9,
+                help='이번 판단의 폭력 확률이 이 값 이상이면 평균을 기다리지 않고 바로 1 (0이면 끔)')
 ap.add_argument('--port', type=int, default=8000, help='노트북에서 접속할 포트')
 ap.add_argument('--width', type=int, default=640, help='카메라 가로 크기')
 ap.add_argument('--height', type=int, default=480, help='카메라 세로 크기')
@@ -138,7 +147,8 @@ frame_lock = threading.Lock()
 latest_frame = None                     # 화면 전송용 최신 프레임
 state_cond = threading.Condition()      # 새 결과가 나오면 /events 에 알림
 state = {'violence': 0, 'prob': 0.0, 'now': 0.0, 'seq': 0, 'time': '', 'ms': 0, 'motion': 0.0, 'still': False, 'ready': False}
-clip_q = queue.Queue(maxsize=1)         # 판단할 1초 클립 (밀리면 오래된 클립은 버림)
+frame_q = queue.Queue(maxsize=FRAMES * 2)   # 0.1초마다 뽑은 프레임 (처리가 2초 이상 밀리면 비우고 다시 시작)
+RESET = object()                             # 대기열을 비웠다는 표시
 
 
 def capture_loop(src):
@@ -151,9 +161,9 @@ def capture_loop(src):
 
 
 def sampler_loop():
-    """0.1초마다 최신 프레임을 하나씩 모아 10장(1초)이 되면 판단 대기열에 넣음"""
+    """0.1초마다 최신 프레임을 하나씩 판단 대기열에 넣음 (학습 때와 같은 간격)"""
     interval = CLIP_SEC / FRAMES
-    clip, next_t = [], time.time()
+    next_t = time.time()
     while running:
         time.sleep(max(0.0, next_t - time.time()))
         next_t += interval
@@ -163,51 +173,78 @@ def sampler_loop():
             f = None if latest_frame is None else latest_frame.copy()
         if f is None:
             continue
-        clip.append(f)
-        if len(clip) == FRAMES:
-            if clip_q.full():                 # 판단이 밀리면 지난 클립은 버리고 최신 것만
+        try:
+            frame_q.put_nowait((time.time(), f))
+        except queue.Full:                    # 처리가 2초 넘게 밀림 → 비우고 최신 화면부터 다시
+            while True:
                 try:
-                    clip_q.get_nowait()
+                    frame_q.get_nowait()
                 except queue.Empty:
-                    pass
-            clip_q.put(clip)
-            clip = []
+                    break
+            frame_q.put(RESET)
+            frame_q.put((time.time(), f))
 
 
 def infer_loop(backbone, lstm):
+    """① 프레임이 들어올 때마다 특징을 미리 뽑아 두고(최근 10장 유지),
+       hop초마다 '최근 1초' 전체로 판단 → 1초를 다 모을 때까지 기다리지 않음"""
+    hop_frames = max(1, round(args.hop * FRAMES / CLIP_SEC))
     hist = collections.deque(maxlen=args.smooth)
+    feats = collections.deque(maxlen=FRAMES)
+    frames = collections.deque(maxlen=FRAMES)
+    since, work_ms = 0, 0.0
     log = None
     if args.log:
         new = not os.path.exists(args.log)
         log = open(args.log, 'a', newline='', encoding='utf-8')
         w = csv.writer(log)
         if new:
-            w.writerow(['time', 'violence', 'avg_prob', 'this_prob', 'process_ms', 'motion', 'still'])
+            w.writerow(['time', 'violence', 'avg_prob', 'this_prob', 'process_ms', 'motion', 'still', 'instant', 'delay_s'])
     while running:
         try:
-            clip = clip_q.get(timeout=1.0)
+            item = frame_q.get(timeout=1.0)
         except queue.Empty:
             continue
+        if item is RESET:                     # ③ 너무 밀려서 대기열을 비움 → 처음부터 다시 모음
+            feats.clear(); frames.clear(); since = 0
+            print('[주의] 처리가 밀려서 최신 화면부터 다시 시작합니다. (라즈베리파이가 느리면 --hop 을 늘리세요)', flush=True)
+            continue
+        t_frame, f = item
         t0 = time.perf_counter()
-        motion = motion_score(clip)
-        feats = np.concatenate([backbone(prep_frame(f)[np.newaxis]) for f in clip])   # (10, 1280)
-        p = float(lstm(feats[np.newaxis])[0, 1])                                      # 모델이 낸 폭력 확률
-        ms = int((time.perf_counter() - t0) * 1000)
+        feats.append(backbone(prep_frame(f)[np.newaxis])[0])     # 이 프레임의 특징 (1280)
+        frames.append(f)
+        since += 1
+        work_ms += (time.perf_counter() - t0) * 1000
+        if len(feats) < FRAMES or since < hop_frames:
+            continue
+        since = 0
+
+        t1 = time.perf_counter()
+        motion = motion_score(list(frames))
+        p = float(lstm(np.stack(feats)[np.newaxis])[0, 1])        # 최근 1초의 폭력 확률
+        ms = int(work_ms + (time.perf_counter() - t1) * 1000)
+        work_ms = 0.0
+        delay = time.time() - t_frame                              # ③ 화면 → 결과까지 밀린 시간
+
         still = args.motion_min > 0 and motion < args.motion_min
         hist.append(0.0 if still else p)    # 움직임이 거의 없으면 폭력이 아님 → 0으로 취급
         avg = float(np.mean(hist))
-        v = int(avg >= args.thresh)
-        now = time.strftime('%H:%M:%S')
+        instant = (not still) and args.instant > 0 and p >= args.instant   # ② 확실하면 바로 경고
+        v = int(avg >= args.thresh or instant)
+        shown = max(avg, p) if instant else avg
+        now = time.strftime('%H:%M:%S') + f'.{int((time.time() % 1) * 10)}'
         with state_cond:
-            state.update(violence=v, prob=round(avg, 4), now=round(p, 4), time=now, ms=ms,
+            state.update(violence=v, prob=round(shown, 4), now=round(p, 4), time=now, ms=ms,
                          motion=round(motion, 2), still=still, ready=True)
             state['seq'] += 1
             state_cond.notify_all()
+        mark = ''
+        if v:
+            mark = '  <-- 폭력 감지' + (' (즉시)' if instant and avg < args.thresh else '')
         print(f'{now}  {v}  평균 {avg:.3f}  이번 {p:.3f}  움직임 {motion:5.1f}'
-              + ('(정지→0)' if still else '        ') + f'  ({ms} ms)'
-              + ('  <-- 폭력 감지' if v else ''), flush=True)
+              + ('(정지→0)' if still else '        ') + f'  ({ms} ms, 지연 {delay:.1f}s)' + mark, flush=True)
         if log:
-            w.writerow([now, v, f'{avg:.4f}', f'{p:.4f}', ms, f'{motion:.2f}', int(still)])
+            w.writerow([now, v, f'{avg:.4f}', f'{p:.4f}', ms, f'{motion:.2f}', int(still), int(instant), f'{delay:.2f}'])
             log.flush()
 
 
