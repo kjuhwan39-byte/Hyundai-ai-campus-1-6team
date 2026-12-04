@@ -68,7 +68,7 @@ void start_thread(void *(*fn)(void *), void *arg)
 
 /* ---------------- 조건 변수 공통 도구 ---------------- */
 /* 시스템 시간이 바뀌어도(NTP 등) 영향 없도록 단조 시계 기준 조건 변수 */
-static void cond_init_mono(pthread_cond_t *c)
+void cond_init_mono(pthread_cond_t *c)
 {
     pthread_condattr_t a;
     pthread_condattr_init(&a);
@@ -78,7 +78,7 @@ static void cond_init_mono(pthread_cond_t *c)
 }
 
 /* 지금부터 timeout 초 뒤의 시각 (pthread_cond_timedwait 용) */
-static struct timespec deadline_after(double timeout)
+struct timespec deadline_after(double timeout)
 {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);

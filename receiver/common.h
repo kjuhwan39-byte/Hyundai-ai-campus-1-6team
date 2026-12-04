@@ -14,6 +14,7 @@
 #include <stdatomic.h>
 #include <stddef.h>
 #include <sys/types.h>
+#include <time.h>
 
 /* 종료 신호 — 모든 스레드가 보고 조용히 끝남 */
 extern atomic_int g_stop;
@@ -26,6 +27,10 @@ void sleep_s(double s);
 void log_msg(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 char *strip(char *s);
 void start_thread(void *(*fn)(void *), void *arg);
+
+/* 조건 변수 공통 도구 (Event, 이벤트 큐, LCD 스레드가 같이 씀) */
+void cond_init_mono(pthread_cond_t *c);           /* 단조 시계 기준 조건 변수 (시스템 시간이 바뀌어도 영향 없음) */
+struct timespec deadline_after(double timeout);   /* 지금부터 timeout 초 뒤 (pthread_cond_timedwait 용) */
 
 /* threading.Event 와 같은 것 */
 typedef struct {

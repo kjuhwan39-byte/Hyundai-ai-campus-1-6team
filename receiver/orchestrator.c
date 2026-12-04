@@ -280,6 +280,8 @@ static void shutdown_all(int in_emergency)
     if (!in_emergency) esp_close(&A.esp);   /* 평상시엔 정지 명령 's' 후 포트 닫기 (비상 중엔 상태 유지) */
     mic_stop(&A.mic);
     report_stopped(&A.lcd);
+    if (!lcd_flush(&A.lcd, 0.5))            /* LCD는 비동기 → 종료 화면이 실제로 그려질 때까지 잠깐 대기 */
+        log_msg("[LCD] 종료 화면 표시 시간 초과");
     log_msg("종료");
     fflush(stdout);
     _exit(0);
