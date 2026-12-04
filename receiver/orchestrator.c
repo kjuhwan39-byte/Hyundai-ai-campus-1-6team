@@ -1,4 +1,14 @@
-/* orchestrator.c — 상태 머신 + 터미널 입력 */
+/*
+ * orchestrator.c — 상태 머신 + 터미널 입력
+ *
+ * 규칙: 상태(state)를 읽고 바꾸는 것은 orchestrator 스레드(orch_run 을 부른 스레드) 하나뿐
+ *   [UDP 수신 스레드] ── EV_DANGER ──────────────────┐
+ *   [키보드 스레드]   ── EV_DANGER / EV_RELEASE ─────┼──▶ [이벤트 큐] ──▶ [orchestrator] ── fsm_set() ──▶ state
+ *                     ── EV_ESP_CMD / EV_QUIT ───────┘                       └─▶ ESP32(w/e), LCD, 스피커
+ *   - 다른 스레드는 상태 · ESP32 · LCD 를 직접 건드리지 않고 이벤트만 넣음
+ *   - "상태 바꾸기 + 그 상태에 맞는 명령 전송"이 한 스레드 안에서 차례로 일어나므로
+ *     비상 처리('w' 재전송) 도중에 다른 스레드의 'e' 가 끼어들 수 없음
+ */
 #include "common.h"
 #include "config.h"
 #include "orchestrator.h"
@@ -10,13 +20,28 @@
 #include "voice.h"
 
 #include <math.h>
-#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
 
 static const char *STATE_NAME[] = {"IDLE", "ALERT", "EMERGENCY"};
 enum { CONF_NONE, CONF_VOICE, CONF_KNOCK };
+
+/* 다른 스레드가 큐에 넣는 이벤트 종류 */
+enum {
+    EV_DANGER,      /* 위험 의심 (piA '1', 키보드 t) */
+    EV_RELEASE,     /* 비상 해제 요청 (키보드 e) */
+    EV_ESP_CMD,     /* ESP32로 보낼 수동 명령 (키보드 1~5/u/d/s/r/l/f/c ...) — arg 에 명령 */
+    EV_QUIT,        /* 종료 (키보드 q) */
+};
+
+/* 허용되는 상태 전이 (상태도의 화살표와 같음). 이 표에 없는 전이는 fsm_set() 이 거부 */
+static const int FSM_ALLOWED[3][3] = {
+    /*  다음 →          IDLE  ALERT  EMERGENCY */
+    /* IDLE      */    {0,    1,     0},
+    /* ALERT     */    {1,    0,     1},
+    /* EMERGENCY */    {1,    0,     0},
+};
 
 static struct {
     Args a;
@@ -25,14 +50,36 @@ static struct {
     Mic mic;
     Knock *knock;
     double mic_db_voice;
-    atomic_int state, running, emerg_gen;
-    Event trigger;
+    EvQueue events;             /* 다른 스레드 → orchestrator */
+    pthread_t owner;            /* 상태를 바꿀 수 있는 유일한 스레드 */
+    int state;                  /* owner 스레드만 읽고 씀 → atomic 불필요 */
+    int running;                /* owner 스레드만 읽고 씀 */
+    double emerg_t0;            /* 비상 표시 시작 시각 (층 조회 15초 제한용) */
+    double next_redraw;         /* 비상 중 다음 LCD 다시 그리기 시각 */
 } A;
 
-/* receiver 가 0→1 을 보면 불러 주는 콜백 */
-static void on_danger_signal(void) { ev_set(&A.trigger); }
+/* ---------------- 상태 변경 (유일한 창구) ---------------- */
+static int fsm_set(int to, const char *why)
+{
+    if (!pthread_equal(pthread_self(), A.owner)) {
+        log_msg("[상태][버그] orchestrator 스레드가 아닌 곳에서 %s 로 바꾸려 함 — 무시", STATE_NAME[to]);
+        return 0;
+    }
+    int from = A.state;
+    if (!FSM_ALLOWED[from][to]) {
+        log_msg("[상태][버그] %s → %s 는 허용되지 않는 전이 — 무시 (%s)", STATE_NAME[from], STATE_NAME[to], why);
+        return 0;
+    }
+    A.state = to;
+    log_msg("[상태] %s → %s (%s)", STATE_NAME[from], STATE_NAME[to], why);
+    return 1;
+}
 
-/* --- piB 터미널 입력 --- */
+/* ---------------- 다른 스레드: 이벤트만 넣음 ---------------- */
+/* receiver 가 0→1 을 보면 불러 주는 콜백 (UDP 수신 스레드에서 실행됨) */
+static void on_danger_signal(void) { evq_push(&A.events, EV_DANGER, "piA", NULL); }
+
+/* piB 터미널 입력 (키보드 스레드) — 상태 · ESP32 · LCD 를 직접 건드리지 않음 */
 static void *keyboard_loop(void *arg)
 {
     (void)arg;
@@ -45,29 +92,67 @@ static void *keyboard_loop(void *arg)
         char *cmd = strip(buf);
         if (!*cmd) continue;
         if (strcmp(cmd, "q") == 0) {
-            atomic_store(&A.running, 0);
-            ev_set(&A.trigger);
+            evq_push(&A.events, EV_QUIT, "키보드", NULL);
             return NULL;
         }
-        if (strcmp(cmd, "t") == 0) {
-            ev_set(&A.trigger);
-        } else if (strcmp(cmd, "e") == 0) {
-            esp_send(&A.esp, "e");
-            int expected = EMERGENCY;
-            if (atomic_compare_exchange_strong(&A.state, &expected, IDLE)) {
-                report_ready(&A.lcd);
-                log_msg("비상 해제 요청 → 평상시 복귀");
-            }
-        } else {
-            esp_send(&A.esp, cmd);
-        }
+        if (strcmp(cmd, "t") == 0)
+            evq_push(&A.events, EV_DANGER, "키보드 t", NULL);
+        else if (strcmp(cmd, "e") == 0)
+            evq_push(&A.events, EV_RELEASE, "키보드", NULL);
+        else if (strlen(cmd) >= EV_ARG_LEN)
+            log_msg("[입력] 명령이 너무 김 (최대 %d글자): %s", EV_ARG_LEN - 1, cmd);
+        else
+            evq_push(&A.events, EV_ESP_CMD, "키보드", cmd);
     }
     return NULL;
+}
+
+/* ---------------- orchestrator 스레드: 이벤트 처리 ---------------- */
+static void handle_danger(const char *src);
+
+/* "현재 상태 + 들어온 이벤트" → 할 일. 모든 이벤트는 여기 한 곳에서 결정 */
+static void handle_event(const EvMsg *ev)
+{
+    switch (ev->type) {
+    case EV_DANGER:
+        if (A.state != IDLE)
+            log_msg("이미 %s 상태 — 새 감지 무시 (%s)", STATE_NAME[A.state], ev->src);
+        else
+            handle_danger(ev->src);
+        break;
+
+    case EV_RELEASE:
+        if (A.state == EMERGENCY) {
+            esp_send(&A.esp, "e");           /* 'e' 전송과 상태 변경을 같은 스레드가 연달아 처리 */
+            fsm_set(IDLE, "e 입력 — 비상 해제");
+            report_ready(&A.lcd);
+        } else if (A.state == IDLE) {
+            /* piB는 평상시라도 ESP32만 비상으로 남아 있을 수 있음 (piB 재시작 등) → 해제 명령은 전달 */
+            esp_send(&A.esp, "e");
+            log_msg("평상시 상태 — ESP32에 해제 명령(e)만 전달");
+        } else {
+            log_msg("확인 중(ALERT)이라 해제할 비상이 없음 — 무시");
+        }
+        break;
+
+    case EV_ESP_CMD:
+        if (strcmp(ev->arg, "w") == 0) {     /* 키보드 'w'는 ESP32만 비상이 되고 piB 상태와 어긋남 */
+            log_msg("[입력] 'w'는 직접 보낼 수 없음 (piB 상태와 어긋남) — 시험은 t 를 사용");
+            break;
+        }
+        esp_send(&A.esp, ev->arg);           /* 비상 중 이동 명령은 ESP32가 스스로 거부함 */
+        break;
+
+    case EV_QUIT:
+        A.running = 0;
+        break;
+    }
 }
 
 /* 안내 음성이 나오는 동안 + 끝난 뒤 CONFIRM_WINDOW 초 동안 큰 소리 / 노크 2번을 기다림.
  * - 음성 재생 중: 스피커 소리를 비명으로 착각하지 않도록 높은 기준(mic_db_voice) 사용
  * - 음성 종료 후: 평상시 기준(mic_db) 사용
+ * - 확인 중에 들어온 이벤트도 그때그때 처리 (쌓아 두면 나중에 엉뚱한 상태에서 실행됨)
  * - 확인되는 즉시 음성을 끊고 CONF_VOICE / CONF_KNOCK 반환, 시간이 다 되면 CONF_NONE */
 static int confirm(Proc *proc)
 {
@@ -87,7 +172,11 @@ static int confirm(Proc *proc)
     int loud_n = 0, result = CONF_NONE;
     double voice_end = -1;
     char last_l2[32] = "";
-    while (atomic_load(&A.running) && !g_sigint) {
+    while (A.running && !g_sigint) {
+        EvMsg ev;                                   /* ALERT 중 이벤트: t/piA·e 는 무시 기록, q 는 종료 */
+        while (evq_pop(&A.events, &ev, 0)) handle_event(&ev);
+        if (!A.running) break;
+
         double now = mono();
         int playing = proc_running(proc);
         if (!playing && voice_end < 0) {
@@ -135,18 +224,53 @@ static int confirm(Proc *proc)
     return result;
 }
 
-/* 비상 중 LCD를 1초마다 다시 그림 (모터 정지·문 열림 잡음으로 글자가 깨져도 1초 안에 복구)
- * 정지할 때까지 최대 15초 동안 ESP32에 'f'로 현재 층을 물어봄 */
-static void *emergency_display_loop(void *arg)
+/* IDLE 에서 위험 의심 이벤트를 받았을 때: ALERT → (확인) → EMERGENCY 또는 IDLE */
+static void handle_danger(const char *src)
 {
-    int gen = (int)(intptr_t)arg;
-    double t0 = mono();
-    while (atomic_load(&A.state) == EMERGENCY && atomic_load(&A.emerg_gen) == gen && !stopping()) {
-        if (mono() - t0 < 15) esp_send(&A.esp, "f");
-        report_emergency(&A.lcd, esp_floor(&A.esp));
-        sleep_s(1.0);
+    /* 1) 위험 의심 → 안내 음성 재생 시작 (기다리지 않음) + 동시에 감지 시작 */
+    double t_sig = mono();
+    fsm_set(ALERT, src);
+    mic_track_baseline(&A.mic, 0);              /* 안내 음성/비명이 평소 소음으로 섞이지 않게 */
+    Proc proc = voice_start_request(A.a.voice, A.a.speaker_device);
+
+    /* 2) 확인 (음성 재생 중 + 음성 끝난 뒤 CONFIRM_WINDOW초) */
+    int how = confirm(&proc);
+    mic_track_baseline(&A.mic, 1);
+    if (g_sigint || !A.running) return;         /* 종료 요청 — 종료 처리는 orch_run 에서 */
+    if (how == CONF_NONE) {
+        fsm_set(IDLE, "음성 후 확인 없음");
+        log_msg("음성 후 %.0f초 동안 확인 없음 → 평상시 복귀", CONFIRM_WINDOW);
+        report_ready(&A.lcd);
+        return;
     }
-    return NULL;
+
+    /* 3) 확인됨 → ESP32 비상을 가장 먼저 (LCD 등은 그 다음)
+     *    이 사이에 들어온 e / t 이벤트는 큐에서 기다렸다가, 비상 처리가 끝난 뒤 차례로 처리됨 */
+    double t_conf = mono();
+    fsm_set(EMERGENCY, how == CONF_VOICE ? "소리 확인" : "노크 확인");
+    esp_send(&A.esp, "w");                       /* 응답 확인 전에 즉시 1회 전송 */
+    log_msg("위험 확정 (%s) → 'w' 즉시 전송", how == CONF_VOICE ? "소리" : "노크");
+    log_msg("[타이밍] 신호 → w 전송 총 %.2f초", t_conf - t_sig);
+    report_emergency(&A.lcd, esp_floor(&A.esp));
+    if (esp_send_emergency(&A.esp, 3, 1.0))      /* 응답 확인 + 없으면 재전송 */
+        log_msg("ESP32 비상 동작 확인");
+    else
+        log_msg("[주의] ESP32 비상 응답을 확인하지 못함 — 연결/출력 확인");
+    A.emerg_t0 = mono();
+    A.next_redraw = A.emerg_t0;                  /* 바로 한 번 층 조회 + 다시 그리기 */
+    log_msg("해제하려면 e 입력");
+}
+
+/* 비상 중 1초마다 LCD를 다시 그림 (모터 정지·문 열림 잡음으로 글자가 깨져도 1초 안에 복구)
+ * 처음 15초 동안은 ESP32에 'f'로 현재 층을 물어봄
+ * (예전엔 별도 스레드였지만, 상태를 보고 출력하는 곳을 orchestrator 하나로 모으기 위해 메인 루프로 옮김) */
+static void emergency_tick(void)
+{
+    double now = mono();
+    if (now < A.next_redraw) return;
+    if (now - A.emerg_t0 < 15) esp_send(&A.esp, "f");
+    report_emergency(&A.lcd, esp_floor(&A.esp));
+    A.next_redraw = now + 1.0;
 }
 
 /* 모든 스레드를 멈추고 깔끔하게 종료 */
@@ -164,9 +288,9 @@ static void shutdown_all(int in_emergency)
 void orch_init(const Args *a)
 {
     A.a = *a;
-    atomic_store(&A.state, IDLE);
-    atomic_store(&A.running, 1);
-    ev_init(&A.trigger);
+    A.state = IDLE;                         /* 초기값 (전이가 아니므로 fsm_set 을 거치지 않음) */
+    A.running = 1;
+    evq_init(&A.events);
 
     char err[256];
     if (!lcd_open(&A.lcd, err, sizeof err))
@@ -184,50 +308,16 @@ void orch_init(const Args *a)
 
 void orch_run(void)
 {
+    A.owner = pthread_self();               /* 이 스레드만 상태를 바꿀 수 있음 */
     receiver_start(A.a.port, on_danger_signal);
     start_thread(keyboard_loop, NULL);
     report_ready(&A.lcd);
-    while (atomic_load(&A.running) && !g_sigint) {
-        if (!ev_wait(&A.trigger, 0.2)) continue;
-        ev_clear(&A.trigger);
-        if (!atomic_load(&A.running)) break;
-        int st = atomic_load(&A.state);
-        if (st != IDLE) {
-            log_msg("이미 %s 상태 — 새 감지 무시", STATE_NAME[st]);
-            continue;
-        }
-
-        /* 1) 위험 의심 → 안내 음성 재생 시작 (기다리지 않음) + 동시에 감지 시작 */
-        double t_sig = mono();
-        atomic_store(&A.state, ALERT);
-        mic_track_baseline(&A.mic, 0);              /* 안내 음성/비명이 평소 소음으로 섞이지 않게 */
-        Proc proc = voice_start_request(A.a.voice, A.a.speaker_device);
-
-        /* 2) 확인 (음성 재생 중 + 음성 끝난 뒤 CONFIRM_WINDOW초) */
-        int how = confirm(&proc);
-        mic_track_baseline(&A.mic, 1);
-        if (g_sigint || !atomic_load(&A.running)) break;
-        if (how == CONF_NONE) {
-            log_msg("음성 후 %.0f초 동안 확인 없음 → 평상시 복귀", CONFIRM_WINDOW);
-            atomic_store(&A.state, IDLE);
-            report_ready(&A.lcd);
-            continue;
-        }
-
-        /* 3) 확인됨 → ESP32 비상을 가장 먼저 (LCD 등은 그 다음) */
-        double t_conf = mono();
-        atomic_store(&A.state, EMERGENCY);
-        esp_send(&A.esp, "w");                       /* 응답 확인 전에 즉시 1회 전송 */
-        log_msg("위험 확정 (%s) → 'w' 즉시 전송", how == CONF_VOICE ? "소리" : "노크");
-        log_msg("[타이밍] 신호 → w 전송 총 %.2f초", t_conf - t_sig);
-        report_emergency(&A.lcd, esp_floor(&A.esp));
-        if (esp_send_emergency(&A.esp, 3, 1.0))      /* 응답 확인 + 없으면 재전송 */
-            log_msg("ESP32 비상 동작 확인");
-        else
-            log_msg("[주의] ESP32 비상 응답을 확인하지 못함 — 연결/출력 확인");
-        int gen = atomic_fetch_add(&A.emerg_gen, 1) + 1;
-        start_thread(emergency_display_loop, (void *)(intptr_t)gen);
-        log_msg("해제하려면 e 입력");
+    while (A.running && !g_sigint) {
+        EvMsg ev;
+        if (evq_pop(&A.events, &ev, 0.2))   /* 이벤트가 없으면 0.2초마다 깨어나 종료·비상 표시 확인 */
+            handle_event(&ev);
+        if (A.state == EMERGENCY)
+            emergency_tick();
     }
-    shutdown_all(atomic_load(&A.state) == EMERGENCY);
+    shutdown_all(A.state == EMERGENCY);
 }

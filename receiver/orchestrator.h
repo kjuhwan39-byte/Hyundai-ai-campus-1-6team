@@ -1,8 +1,13 @@
 /*
  * orchestrator.h — 상태 머신 (의심 → 확인 → 신고)
- *   IDLE ──piA '1'──▶ ALERT ──소리/노크 2번──▶ EMERGENCY ──e 입력──▶ IDLE
- *                       └── 음성 후 3초 확인 없음 ──▶ IDLE
+ *   IDLE ──piA '1' / t──▶ ALERT ──소리/노크 2번──▶ EMERGENCY ──e 입력──▶ IDLE
+ *                          └── 음성 후 3초 확인 없음 ──▶ IDLE
  *   다른 모듈(receiver, knock, audio, voice, reporter, serial_bridge)을 묶어서 흐름을 만듦
+ *
+ *   상태 변경 단일화:
+ *   - 상태를 바꾸는 곳은 orchestrator 스레드(orch_run 을 부른 스레드)의 fsm_set() 하나뿐
+ *   - UDP 수신 · 키보드 스레드는 이벤트 큐에 "이런 일이 있었다"만 넣음
+ *   - 상태에 따른 ESP32 명령(w / e)과 LCD 표시도 같은 스레드가 순서대로 처리
  */
 #ifndef PIB_ORCHESTRATOR_H
 #define PIB_ORCHESTRATOR_H

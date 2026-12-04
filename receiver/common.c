@@ -66,13 +66,32 @@ void start_thread(void *(*fn)(void *), void *arg)
         log_msg("[오류] 스레드 생성 실패");
 }
 
-/* ---------------- Event ---------------- */
-void ev_init(Event *e)
+/* ---------------- 조건 변수 공통 도구 ---------------- */
+/* 시스템 시간이 바뀌어도(NTP 등) 영향 없도록 단조 시계 기준 조건 변수 */
+static void cond_init_mono(pthread_cond_t *c)
 {
     pthread_condattr_t a;
     pthread_condattr_init(&a);
     pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
-    pthread_cond_init(&e->c, &a);
+    pthread_cond_init(c, &a);
+    pthread_condattr_destroy(&a);
+}
+
+/* 지금부터 timeout 초 뒤의 시각 (pthread_cond_timedwait 용) */
+static struct timespec deadline_after(double timeout)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    long ns = ts.tv_nsec + (long)((timeout - (long)timeout) * 1e9);
+    ts.tv_sec += (time_t)timeout + ns / 1000000000L;
+    ts.tv_nsec = ns % 1000000000L;
+    return ts;
+}
+
+/* ---------------- Event ---------------- */
+void ev_init(Event *e)
+{
+    cond_init_mono(&e->c);
     pthread_mutex_init(&e->m, NULL);
     e->flag = 0;
 }
@@ -82,17 +101,56 @@ void ev_clear(Event *e) { pthread_mutex_lock(&e->m); e->flag = 0; pthread_mutex_
 
 int ev_wait(Event *e, double timeout)
 {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    long ns = ts.tv_nsec + (long)((timeout - (long)timeout) * 1e9);
-    ts.tv_sec += (time_t)timeout + ns / 1000000000L;
-    ts.tv_nsec = ns % 1000000000L;
+    struct timespec ts = deadline_after(timeout);
     pthread_mutex_lock(&e->m);
     while (!e->flag)
         if (pthread_cond_timedwait(&e->c, &e->m, &ts) == ETIMEDOUT) break;
     int r = e->flag;
     pthread_mutex_unlock(&e->m);
     return r;
+}
+
+/* ---------------- 이벤트 큐 ---------------- */
+void evq_init(EvQueue *q)
+{
+    pthread_mutex_init(&q->m, NULL);
+    cond_init_mono(&q->c);
+    q->head = q->count = 0;
+}
+
+int evq_push(EvQueue *q, int type, const char *src, const char *arg)
+{
+    if (!src) src = "?";
+    pthread_mutex_lock(&q->m);
+    if (q->count == EVQ_CAP) {
+        pthread_mutex_unlock(&q->m);
+        log_msg("[이벤트][주의] 큐가 가득 참 — %s 이벤트(%d) 버림", src, type);
+        return 0;
+    }
+    EvMsg *e = &q->buf[(q->head + q->count) % EVQ_CAP];
+    e->type = type;
+    e->src = src;
+    snprintf(e->arg, sizeof e->arg, "%s", arg ? arg : "");
+    q->count++;
+    pthread_cond_signal(&q->c);             /* 기다리는 orchestrator 깨우기 */
+    pthread_mutex_unlock(&q->m);
+    return 1;
+}
+
+int evq_pop(EvQueue *q, EvMsg *out, double timeout)
+{
+    struct timespec dl = deadline_after(timeout > 0 ? timeout : 0);
+    pthread_mutex_lock(&q->m);
+    while (q->count == 0 && timeout > 0)
+        if (pthread_cond_timedwait(&q->c, &q->m, &dl) == ETIMEDOUT) break;
+    int got = q->count > 0;
+    if (got) {                              /* 먼저 들어온 것부터 (FIFO) */
+        *out = q->buf[q->head];
+        q->head = (q->head + 1) % EVQ_CAP;
+        q->count--;
+    }
+    pthread_mutex_unlock(&q->m);
+    return got;
 }
 
 /* ---------------- 외부 프로그램 실행 ---------------- */
