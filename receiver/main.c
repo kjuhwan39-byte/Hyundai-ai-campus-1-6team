@@ -23,6 +23,7 @@
  *   ./piB_main --test          # 센서 점검 모드 (LCD, 스피커, 마이크 음량, 진동 감지)
  *   ./piB_main --no-esp        # ESP32 없이 실행 (흐름만 테스트)
  *   ./piB_main --mic-device plughw:2,0 --esp-port /dev/ttyUSB1   # 장치 직접 지정
+ *   ./piB_main --sync-log      # 로그를 예전처럼 바로 출력 (디버깅 · 비동기와 비교용)
  */
 #include "common.h"
 #include "config.h"
@@ -55,7 +56,8 @@ static void usage(const char *prog)
            "  --calibrate          안내 음성을 재생하며 스피커 소리 크기를 측정해 '음성 중 기준'을 저장\n"
            "  --mic-auto           고정 기준 대신 평소 소음+20dB(최소 -35)로 자동 설정\n"
            "  --vib-active-low     진동 시 DO가 LOW가 되는 모듈이면 사용\n"
-           "  --test               센서 점검 모드\n",
+           "  --test               센서 점검 모드\n"
+           "  --sync-log           로그를 로그 스레드 없이 바로 출력 (디버깅 · 비교용, 기본: 비동기 출력)\n",
            prog, UDP_PORT, SPEAKER_CARD, SPEAKER_VOLUME, MIC_DB, MIC_DB_VOICE_DEFAULT);
 }
 
@@ -92,7 +94,7 @@ int main(int argc, char **argv)
     int mic_given = 0, spk_given = 0;
 
     enum { O_PORT = 1000, O_ESP, O_NOESP, O_MIC, O_SPK, O_VOL, O_VOICE, O_MICDB, O_MICDBV,
-           O_CAL, O_AUTO, O_VIBLOW, O_TEST };
+           O_CAL, O_AUTO, O_VIBLOW, O_TEST, O_SYNCLOG };
     static struct option opts[] = {
         {"port", required_argument, 0, O_PORT},
         {"esp-port", required_argument, 0, O_ESP},
@@ -107,6 +109,7 @@ int main(int argc, char **argv)
         {"mic-auto", no_argument, 0, O_AUTO},
         {"vib-active-low", no_argument, 0, O_VIBLOW},
         {"test", no_argument, 0, O_TEST},
+        {"sync-log", no_argument, 0, O_SYNCLOG},
         {"help", no_argument, 0, 'h'},
         {0, 0, 0, 0}};
     int c;
@@ -125,6 +128,7 @@ int main(int argc, char **argv)
         case O_AUTO:   a->mic_auto = 1; break;
         case O_VIBLOW: a->vib_active_low = 1; break;
         case O_TEST:   a->test = 1; break;
+        case O_SYNCLOG: a->sync_log = 1; break;
         case 'h':      usage(argv[0]); return 0;
         default:       usage(argv[0]); return 2;
         }
@@ -132,6 +136,8 @@ int main(int argc, char **argv)
     if (!mic_given) a->mic_device = mic_device_default();
     if (!spk_given) a->speaker_device = speaker_device_default();
     if (a->mic_auto) a->has_mic_db = 0;
+
+    log_start(a->sync_log);     /* 이후 로그는 로그 스레드가 출력 (각 모드는 _exit 전에 log_flush 로 큐를 비움) */
 
     if (a->calibrate) run_calibrate(a);
     else if (a->test) run_test(a);

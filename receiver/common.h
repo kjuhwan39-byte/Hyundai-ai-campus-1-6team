@@ -21,12 +21,22 @@ extern atomic_int g_stop;
 extern volatile sig_atomic_t g_sigint;   /* Ctrl+C */
 extern volatile int g_wake_fd;           /* Ctrl+C 때 깨울 eventfd (-1 = 없음) — orchestrator 가 이벤트 큐의 fd 로 설정 */
 void wake_from_signal(void);             /* 시그널 핸들러에서 호출 (async-signal-safe) */
-extern pthread_mutex_t g_out;            /* 화면 출력 잠금 */
 
 int stopping(void);
 double mono(void);                        /* 단조 시계(초) */
 void sleep_s(double s);
-void log_msg(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+
+/* 로그 (비동기) — 화면 출력은 모두 이 함수들로만 (printf 로 직접 출력하지 말 것)
+ *   [로그를 남기는 스레드들] log_msg / log_raw ──▶ [로그 큐 (링 버퍼)] ──▶ [로그 스레드] ──▶ 화면
+ *   - 남기는 쪽은 문자열을 만들어 큐에 넣고 바로 돌아옴 (출력 장치를 기다리지 않음)
+ *   - 큐가 가득 차면 기다리지 않고 버림 → 로그 스레드가 "N줄 누락" 을 한 줄 남김
+ *   - log_start() 전이나 --sync-log 이면 예전처럼 바로 출력 (동기)
+ *   - 시그널 핸들러 안에서는 부르지 말 것 (잠금과 엉켜 멈출 수 있음) */
+void log_start(int sync_mode);            /* 로그 스레드 시작 (main 에서 한 번). sync_mode=1 이면 동기 출력 유지 */
+void log_msg(const char *fmt, ...) __attribute__((format(printf, 1, 2)));   /* "[시:분:초] 내용" + 줄바꿈 */
+void log_raw(const char *fmt, ...) __attribute__((format(printf, 1, 2)));   /* 시각 · 줄바꿈 없이 그대로 (ESP 수신 줄, 메뉴, --test 표시) */
+int log_flush(double timeout);            /* 큐에 남은 로그가 다 출력될 때까지 대기. 다 나갔으면 1 — _exit 전에 반드시 호출 */
+
 char *strip(char *s);
 void start_thread(void *(*fn)(void *), void *arg);
 

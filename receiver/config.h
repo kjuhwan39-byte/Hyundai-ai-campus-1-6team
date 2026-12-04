@@ -53,6 +53,13 @@
 #define SPEAKER_CARD "UACDemoV10"   /* USB 스피커 이름 (aplay -l 의 card 이름) */
 #define SPEAKER_VOLUME 80           /* 스피커 볼륨(%) — 높이면 USB 전원 부족으로 ESP32까지 끊길 수 있음 */
 
+/* ---------------- 로그 (비동기 출력) ---------------- */
+#define LOG_SLOTS 256               /* 로그 큐 칸 수 — 가장 바쁜 순간에 몰리는 줄 수보다 넉넉하게 */
+#define LOG_LINE 1024               /* 한 줄 최대 바이트 (넘으면 잘림). 큐 전체 = 256 × 1KB = 256KB */
+#define LOG_BATCH 65536             /* 로그 스레드가 한 번에 모아서 내보내는 크기 */
+#define LOG_CPU (-1)                /* 로그 스레드를 고정할 CPU 번호. -1 = 고정 안 함
+                                       (개선 ⑨ CPU 코어 분리를 적용하면 0 = CORE_SYS 로 바꿀 것) */
+
 /* ---------------- 명령행 옵션 ---------------- */
 typedef struct {
     int port;
@@ -67,6 +74,7 @@ typedef struct {
     int has_mic_db_voice;
     double mic_db_voice;
     int calibrate, mic_auto, vib_active_low, test;
+    int sync_log;               /* --sync-log: 로그를 예전처럼 바로 출력 (디버깅 · 비교용) */
 } Args;
 
 #endif

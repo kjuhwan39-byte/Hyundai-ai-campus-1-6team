@@ -137,11 +137,8 @@ static void on_esp_note(EspNote what, const char *cmd)
 static void *keyboard_loop(void *arg)
 {
     (void)arg;
-    pthread_mutex_lock(&g_out);
-    printf("명령: 1~5/u/d/s/r/l/f/c → ESP32 전달 | e: 비상 해제 | E: 강제 해제(ESP32 확인 없이) | "
-           "t: 위험 감지 수동 발생 | q: 종료\n");
-    fflush(stdout);
-    pthread_mutex_unlock(&g_out);
+    log_raw("명령: 1~5/u/d/s/r/l/f/c → ESP32 전달 | e: 비상 해제 | E: 강제 해제(ESP32 확인 없이) | "
+            "t: 위험 감지 수동 발생 | q: 종료\n");
     char buf[256];
     while (fgets(buf, sizeof buf, stdin)) {
         char *cmd = strip(buf);
@@ -485,7 +482,7 @@ static void shutdown_all(int in_emergency)
     if (!lcd_flush(&A.lcd, 0.5))            /* LCD는 비동기 → 종료 화면이 실제로 그려질 때까지 잠깐 대기 */
         log_msg("[LCD] 종료 화면 표시 시간 초과");
     log_msg("종료");
-    fflush(stdout);
+    log_flush(1.0);                         /* 로그는 비동기 → 큐에 남은 줄을 다 내보낸 뒤 종료 (_exit 는 아무것도 정리하지 않음) */
     _exit(0);
 }
 

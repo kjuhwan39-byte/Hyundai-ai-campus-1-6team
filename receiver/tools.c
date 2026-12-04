@@ -18,6 +18,15 @@
 static Mic g_mic;
 static Lcd g_lcd;
 
+/* 보정 · 점검 모드 종료 — 로그는 비동기라서 큐를 비운 뒤 _exit (_exit 는 아무것도 정리하지 않음) */
+static void tools_exit(Mic *mic, int code)
+{
+    atomic_store(&g_stop, 1);
+    mic_stop(mic);
+    log_flush(1.0);
+    _exit(code);
+}
+
 static void json_str(FILE *f, const char *s)
 {
     fputc('"', f);
@@ -64,7 +73,7 @@ void run_calibrate(const Args *a)
     double base = -100;
     if (!mic_ok(mic) || !mic_baseline(mic, &base)) {
         log_msg("[보정] 마이크가 동작하지 않음 — --mic-device 확인");
-        atomic_store(&g_stop, 1); mic_stop(mic); fflush(stdout); _exit(1);
+        tools_exit(mic, 1);
     }
     log_msg("[보정] 평소 소음 %.1f dBFS → 안내 음성 재생하며 측정 (말하거나 치지 마세요)", base);
     knock_reset(knock);
@@ -74,7 +83,7 @@ void run_calibrate(const Args *a)
     Proc proc = play_async(path, a->speaker_device);
     size_t cap = 1024, n = 0;
     double *levels = malloc(cap * sizeof *levels);
-    if (!levels) { log_msg("[보정] 메모리 부족"); atomic_store(&g_stop, 1); mic_stop(mic); _exit(1); }
+    if (!levels) { log_msg("[보정] 메모리 부족"); tools_exit(mic, 1); }
     MicBlock b;
     while (proc_running(&proc) && !g_sigint)
         if (mic_next_block(mic, seq, &b, 0.2)) take_block(&b, &seq, &skipped, &levels, &n, &cap);
@@ -82,7 +91,7 @@ void run_calibrate(const Args *a)
     int tail = (int)ceil(VOICE_TAIL / MIC_BLOCK_SEC - 1e-9);
     for (int k = 0; k < tail && !g_sigint; k++)
         if (mic_next_block(mic, seq, &b, 1.0)) take_block(&b, &seq, &skipped, &levels, &n, &cap);
-    if (g_sigint) { proc_terminate(&proc); atomic_store(&g_stop, 1); mic_stop(mic); log_msg("[보정] 취소"); _exit(1); }
+    if (g_sigint) { proc_terminate(&proc); log_msg("[보정] 취소"); tools_exit(mic, 1); }
     log_msg("[보정] PCM 블록 %zu개 측정 (= %.2f초 분량)%s", n, n * MIC_BLOCK_SEC, skipped ? " — 일부 블록을 놓침" : "");
     if (skipped) log_msg("[보정][주의] 블록 %lu개를 놓침 (처리 지연) — 다시 측정 권장", skipped);
     size_t hold = (size_t)ceil(LOUD_HOLD / MIC_BLOCK_SEC - 1e-9);   /* 0.2초 = 블록 4개 */
@@ -119,7 +128,7 @@ void run_calibrate(const Args *a)
         fprintf(f, ",\n  \"knocks_during_voice\": %d,\n  \"date\": \"%s\"\n}", knocks, date);
         fclose(f);
     }
-    printf("\n");
+    log_raw("\n");
     log_msg("[보정] 스피커 소리(마이크 기준): 지속 %.1f / 순간 최대 %.1f dBFS", sustained, peak);
     log_msg("[보정] 음성 재생 중 기준 → %.1f dBFS  (지속 크기 + 6dB) — %s 저장", thr_voice, calib);
     if (thr_voice > -10)
@@ -128,7 +137,7 @@ void run_calibrate(const Args *a)
     if (knocks)
         log_msg("[보정][주의] 음성 재생 중 진동센서가 노크 %d번 감지 — "
                 "스피커 진동이 센서에 전달됨. 스피커와 센서를 떨어뜨리세요", knocks);
-    atomic_store(&g_stop, 1); mic_stop(mic); fflush(stdout); _exit(0);
+    tools_exit(mic, 0);
 }
 
 /* ---------------- 점검 모드 ----------------
@@ -167,20 +176,15 @@ void run_test(const Args *a)
         char bar[64];
         memset(bar, '#', nb);
         bar[nb] = '\0';
-        pthread_mutex_lock(&g_out);
+        /* 같은 줄 덮어쓰기('\r', 줄바꿈 없음)도 로그 큐로 → 다른 로그와 순서가 섞이지 않음 */
         if (knock)
-            printf("\r  마이크 %6.1f dBFS %-30s 블록간격 %3.0fms | 진동핀 %d | 펄스 %ld | 노크 %d  ", db, bar, gap_ms,
-                   knock_level(knock), knock_total_pulses(knock), knock_count(knock));
+            log_raw("\r  마이크 %6.1f dBFS %-30s 블록간격 %3.0fms | 진동핀 %d | 펄스 %ld | 노크 %d  ", db, bar, gap_ms,
+                    knock_level(knock), knock_total_pulses(knock), knock_count(knock));
         else
-            printf("\r  마이크 %6.1f dBFS %-30s 블록간격 %3.0fms | 진동센서 없음  ", db, bar, gap_ms);
-        fflush(stdout);
-        pthread_mutex_unlock(&g_out);
+            log_raw("\r  마이크 %6.1f dBFS %-30s 블록간격 %3.0fms | 진동센서 없음  ", db, bar, gap_ms);
         sleep_s(0.1);
     }
-    printf("\n");
-    atomic_store(&g_stop, 1);
-    mic_stop(&g_mic);
+    log_raw("\n");
     log_msg("종료");
-    fflush(stdout);
-    _exit(0);
+    tools_exit(&g_mic, 0);
 }

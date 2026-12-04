@@ -133,10 +133,7 @@ static void esp_handle_line(Esp *e, char *raw)
 {
     char *line = strip(raw);
     if (!*line) return;
-    pthread_mutex_lock(&g_out);
-    printf("    [ESP] %s\n", line);
-    fflush(stdout);
-    pthread_mutex_unlock(&g_out);
+    log_raw("    [ESP] %s\n", line);              /* 시각 없이 그대로 — 로그 큐로 (읽기 스레드는 출력을 기다리지 않음) */
     int fl = parse_floor(line);
     if (fl) atomic_store(&e->floor, fl);
 
