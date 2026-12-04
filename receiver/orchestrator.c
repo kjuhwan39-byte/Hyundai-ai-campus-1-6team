@@ -14,6 +14,13 @@
  *   - 결과(응답 확인 / 실패 / 재연결)는 EV_ESP_OK · EV_ESP_FAIL · EV_ESP_RECONNECT 이벤트로 돌아옴
  *   - 비상 해제는 ESP32가 해제를 확인한 뒤에만 IDLE 로 (전송 실패 시 piB만 평상시가 되는 일 방지)
  *   - 비상 명령은 ESP32가 확인할 때까지 계속 다시 요청
+ *
+ * 이벤트 기반 대기 (epoll):
+ *   - orchestrator 는 epoll 하나로 [이벤트 큐의 eventfd] + [안내 음성 프로세스의 pidfd] 를 함께 기다림
+ *   - 센서도 이벤트로: 마이크 스레드 → EV_LOUD (큰 소리 0.2초 연속), 진동 스레드 → EV_KNOCK (노크 인정)
+ *   - 시간으로 하는 일(남은 시간 표시, 확인 시간 끝, 비상 LCD 1초 재출력)은 "다음 마감 시각"을 epoll 타임아웃으로
+ *   - Ctrl+C 도 시그널 핸들러가 eventfd 를 깨워 바로 반응
+ *   → 할 일이 없으면 잠들어 있고, 일이 생기는 순간 깨어남 (예전: 0.05초 / 0.2초마다 깨어나 확인)
  */
 #include "common.h"
 #include "config.h"
@@ -26,9 +33,12 @@
 #include "voice.h"
 
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/epoll.h>
 
 static const char *STATE_NAME[] = {"IDLE", "ALERT", "EMERGENCY"};
 enum { CONF_NONE, CONF_VOICE, CONF_KNOCK };
@@ -42,8 +52,13 @@ enum {
     EV_ESP_OK,      /* ESP32가 w / e 처리를 응답함 — arg 에 명령 (serial_bridge 쓰기 스레드가 넣음) */
     EV_ESP_FAIL,    /* w / e 재전송까지 했지만 응답 없음 — arg 에 명령 */
     EV_ESP_RECONNECT, /* ESP32 USB 재연결 (ESP32가 재부팅돼 비상 상태를 잊었을 수 있음) */
+    EV_KNOCK,       /* 노크 인정 — arg 에 최근 노크 수 (진동 스레드가 넣음, 확인 단계에서만) */
+    EV_LOUD,        /* 큰 소리가 LOUD_HOLD 이상 이어짐 — arg 에 "dB,기준" (마이크 스레드가 넣음, 확인 단계에서만) */
     EV_QUIT,        /* 종료 (키보드 q) */
 };
+
+/* epoll 로 기다리는 대상 */
+enum { SRC_QUEUE = 1, SRC_VOICE = 2 };
 
 /* 허용되는 상태 전이 (상태도의 화살표와 같음). 이 표에 없는 전이는 fsm_set() 이 거부 */
 static const int FSM_ALLOWED[3][3] = {
@@ -69,6 +84,7 @@ static struct {
     int w_acked;                /* 이번 비상에서 ESP32가 w 를 확인했는지 */
     int w_inflight;             /* w 요청을 보내고 결과(OK/FAIL)를 기다리는 중 — 중복 요청 방지 */
     int release_pending;        /* e 를 보내고 ESP32 확인을 기다리는 중 (아직 EMERGENCY) */
+    int epfd;                   /* epoll — 이벤트 큐(eventfd) + 안내 음성 종료(pidfd) */
 } A;
 
 /* ---------------- 상태 변경 (유일한 창구) ---------------- */
@@ -91,6 +107,22 @@ static int fsm_set(int to, const char *why)
 /* ---------------- 다른 스레드: 이벤트만 넣음 ---------------- */
 /* receiver 가 0→1 을 보면 불러 주는 콜백 (UDP 수신 스레드에서 실행됨) */
 static void on_danger_signal(void) { evq_push(&A.events, EV_DANGER, "piA", NULL); }
+
+/* 진동 스레드: 노크를 인정할 때마다 (확인 단계에서만 등록) */
+static void on_knock(int count)
+{
+    char a[EV_ARG_LEN];
+    snprintf(a, sizeof a, "%d", count);
+    evq_push(&A.events, EV_KNOCK, "진동센서", a);
+}
+
+/* 마이크 스레드: 큰 소리가 LOUD_HOLD 이상 이어졌을 때 한 번 (확인 단계에서만 등록) */
+static void on_mic_loud(double db, double thr)
+{
+    char a[EV_ARG_LEN];
+    snprintf(a, sizeof a, "%.1f,%.1f", db, thr);
+    evq_push(&A.events, EV_LOUD, "마이크", a);
+}
 
 /* serial_bridge 가 w / e 결과, 재연결을 알려 주는 콜백 (ESP32 쓰기 · 읽기 스레드에서 실행됨) */
 static void on_esp_note(EspNote what, const char *cmd)
@@ -234,10 +266,34 @@ static void handle_event(const EvMsg *ev)
         }
         break;
 
+    case EV_KNOCK:                           /* 확인 단계가 끝난 뒤 늦게 도착한 센서 이벤트 — 무시 */
+    case EV_LOUD:
+        break;
+
     case EV_QUIT:
         A.running = 0;
         break;
     }
+}
+
+/* ---------------- epoll 대기 ---------------- */
+/* 이벤트 큐 · 안내 음성 종료를 함께 기다림. timeout < 0 이면 무한 대기 (일이 생길 때까지 잠듦)
+ * 돌려주는 값: 깨운 원인 (SRC_* 비트 합, 0 = 시간 초과 또는 시그널) */
+static int wait_sources(double timeout)
+{
+    int ms = timeout < 0 ? -1 : (int)ceil(timeout * 1000);
+    struct epoll_event evs[4];
+    int n = epoll_wait(A.epfd, evs, 4, ms);  /* Ctrl+C 면 EINTR 또는 eventfd 로 바로 깨어남 */
+    int got = 0;
+    for (int i = 0; i < n; i++) got |= (int)evs[i].data.u32;
+    if (got & SRC_QUEUE) evq_clear_fd(&A.events);   /* 알림을 지운 "다음에" 큐를 비움 → 놓치는 이벤트 없음 */
+    return got;
+}
+
+static int epoll_add(int fd, uint32_t src)
+{
+    struct epoll_event ev = {.events = EPOLLIN, .data.u32 = src};
+    return epoll_ctl(A.epfd, EPOLL_CTL_ADD, fd, &ev);
 }
 
 /* 안내 음성이 나오는 동안 + 끝난 뒤 CONFIRM_WINDOW 초 동안 큰 소리 / 노크 2번을 기다림.
@@ -260,54 +316,82 @@ static int confirm(Proc *proc)
     knock_reset(A.knock);
     knock_set_verbose(A.knock, 1);
 
-    int loud_n = 0, result = CONF_NONE;
+    /* 센서 감시 등록 — 조건이 되면 센서 스레드가 이벤트(EV_LOUD / EV_KNOCK)를 넣어 줌 */
+    int hold = (int)ceil(LOUD_HOLD / MIC_BLOCK_SEC - 1e-9);         /* 0.2초 = 50ms 블록 4개 */
+    mic_watch_loud(&A.mic, thr_voice, hold, on_mic_loud);           /* 음성 재생 중엔 높은 기준 */
+    knock_set_listener(A.knock, on_knock);
+
+    /* 안내 음성 종료도 이벤트로: 프로세스가 끝나면 pidfd 가 읽을 수 있는 상태가 됨 */
+    int pfd = -1;
+    if (proc_running(proc)) {
+        pfd = pidfd_of(proc->pid);
+        if (pfd >= 0 && epoll_add(pfd, SRC_VOICE) < 0) { close(pfd); pfd = -1; }
+        if (pfd < 0) log_msg("[알림] pidfd 를 쓸 수 없음 — 안내 음성 종료를 50ms마다 확인");
+    }
+
+    int result = CONF_NONE, tail_done = 0;
     double voice_end = -1;
     char last_l2[32] = "";
     while (A.running && !g_sigint) {
-        EvMsg ev;                                   /* ALERT 중 이벤트: t/piA·e 는 무시 기록, q 는 종료 */
-        while (evq_pop(&A.events, &ev, 0)) handle_event(&ev);
-        if (!A.running) break;
-
         double now = mono();
-        int playing = proc_running(proc);
-        if (!playing && voice_end < 0) {
+        /* 1) 안내 음성 종료 */
+        if (voice_end < 0 && !proc_running(proc)) {
             voice_end = now;
             log_msg("안내 음성 종료 → %.0f초 더 대기", CONFIRM_WINDOW);
+            if (pfd >= 0) { epoll_ctl(A.epfd, EPOLL_CTL_DEL, pfd, NULL); close(pfd); pfd = -1; }
         }
+        /* 2) 음성 직후 잔향 구간(VOICE_TAIL)이 지나면 평상시 기준으로 */
+        if (voice_end >= 0 && !tail_done && now - voice_end >= VOICE_TAIL) {
+            mic_set_loud_threshold(&A.mic, thr);
+            tail_done = 1;
+        }
+        /* 3) 남은 시간 표시 · 확인 시간 끝 · 다음 마감 시각 계산 */
         char l2[32];
+        double deadline = -1;                                       /* -1 = 시간으로 할 일 없음 */
         if (voice_end >= 0) {
             double left = CONFIRM_WINDOW - (now - voice_end);
             if (left <= 0) break;
-            snprintf(l2, sizeof l2, "Shout/Knock2 %2ds", (int)ceil(left));
+            int shown = (int)ceil(left);
+            snprintf(l2, sizeof l2, "Shout/Knock2 %2ds", shown);
+            deadline = voice_end + CONFIRM_WINDOW - (shown - 1);    /* 표시 숫자가 바뀌는 시각 (마지막 = 확인 끝) */
+            if (!tail_done) deadline = fmin(deadline, voice_end + VOICE_TAIL);
         } else {
             snprintf(l2, sizeof l2, "Shout/Knock x2");
+            if (pfd < 0) deadline = now + 0.05;                      /* pidfd 가 없을 때만 50ms 확인 */
         }
         if (strcmp(l2, last_l2) != 0) {
             report_confirm(&A.lcd, l2);
             snprintf(last_l2, sizeof last_l2, "%s", l2);
         }
-
-        int in_voice = playing || (voice_end >= 0 && now - voice_end < VOICE_TAIL);
-        double cur_thr = in_voice ? thr_voice : thr;
-        double db = mic_db(&A.mic);
-        if (mic_ok(&A.mic) && db > cur_thr) {
-            loud_n++;
-            if (loud_n * 0.05 >= LOUD_HOLD - 1e-9) {
-                log_msg("큰 소리 확인 (%.1f dBFS > %.1f%s)", db, cur_thr, in_voice ? ", 음성 재생 중" : "");
+        /* 4) 일이 생길 때까지 잠듦: 이벤트(센서 · 키보드 · piA · ESP32) / 음성 종료 / 마감 시각 */
+        double t = deadline < 0 ? -1 : deadline - mono();
+        wait_sources(deadline < 0 ? -1 : (t < 0 ? 0 : t));
+        /* 5) 들어온 이벤트 처리 — 센서 이벤트는 여기서 판정, 나머지는 handle_event (ALERT 기준) */
+        EvMsg ev;
+        while (result == CONF_NONE && evq_pop(&A.events, &ev, 0)) {
+            int in_voice = voice_end < 0 || !tail_done;
+            if (ev.type == EV_LOUD) {
+                double db = 0, at = 0;
+                sscanf(ev.arg, "%lf,%lf", &db, &at);
+                log_msg("큰 소리 확인 (%.1f dBFS > %.1f%s)", db, at, in_voice ? ", 음성 재생 중" : "");
                 result = CONF_VOICE;
-                break;
+            } else if (ev.type == EV_KNOCK) {
+                int n = atoi(ev.arg);
+                if (n >= KNOCKS_NEEDED) {
+                    log_msg("노크 %d번 확인%s", n, voice_end < 0 ? " (음성 재생 중)" : "");
+                    result = CONF_KNOCK;
+                }
+            } else {
+                handle_event(&ev);
             }
-        } else {
-            loud_n = 0;
         }
-        if (A.knock && knock_count(A.knock) >= KNOCKS_NEEDED) {
-            log_msg("노크 %d번 확인%s", knock_count(A.knock), playing ? " (음성 재생 중)" : "");
-            result = CONF_KNOCK;
-            break;
-        }
-        sleep_s(0.05);
+        if (result != CONF_NONE) break;
     }
+    /* 감시 해제 */
+    mic_unwatch_loud(&A.mic);
+    knock_set_listener(A.knock, NULL);
     knock_set_verbose(A.knock, 0);
+    if (pfd >= 0) { epoll_ctl(A.epfd, EPOLL_CTL_DEL, pfd, NULL); close(pfd); }
     if (proc_running(proc)) {
         proc_terminate(proc);              /* 확인되면 안내 음성 즉시 중단 */
         log_msg("안내 음성 중단");
@@ -383,6 +467,10 @@ void orch_init(const Args *a)
     A.state = IDLE;                         /* 초기값 (전이가 아니므로 fsm_set 을 거치지 않음) */
     A.running = 1;
     evq_init(&A.events);
+    A.epfd = epoll_create1(EPOLL_CLOEXEC);
+    if (A.epfd < 0 || epoll_add(evq_fd(&A.events), SRC_QUEUE) < 0)
+        log_msg("[주의] epoll 준비 실패 — 이벤트 대기가 동작하지 않을 수 있음");
+    g_wake_fd = evq_fd(&A.events);          /* Ctrl+C 때 시그널 핸들러가 이 eventfd 를 깨움 */
 
     char err[256];
     if (!lcd_open(&A.lcd, err, sizeof err))
@@ -405,8 +493,15 @@ void orch_run(void)
     start_thread(keyboard_loop, NULL);
     report_ready(&A.lcd);
     while (A.running && !g_sigint) {
+        /* 평상시엔 이벤트가 올 때까지 무한 대기, 비상 중엔 다음 LCD 재출력 시각까지 */
+        double timeout = -1;
+        if (A.state == EMERGENCY) {
+            timeout = A.next_redraw - mono();
+            if (timeout < 0) timeout = 0;
+        }
+        wait_sources(timeout);
         EvMsg ev;
-        if (evq_pop(&A.events, &ev, 0.2))   /* 이벤트가 없으면 0.2초마다 깨어나 종료·비상 표시 확인 */
+        while (A.running && !g_sigint && evq_pop(&A.events, &ev, 0))
             handle_event(&ev);
         if (A.state == EMERGENCY)
             emergency_tick();

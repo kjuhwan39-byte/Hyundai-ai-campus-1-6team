@@ -9,7 +9,7 @@
 
 typedef void (*receiver_cb)(void);
 
-void receiver_start(int port, receiver_cb on_danger);  /* 수신 + 끊김 감시 스레드 시작 */
+void receiver_start(int port, receiver_cb on_danger);  /* 수신 + 끊김 감시 스레드 시작 (스레드 1개) */
 int receiver_link_ok(void);                             /* 최근 UDP_LINK_TIMEOUT 안에 piA 신호가 왔는지 */
 
 #endif

@@ -15,7 +15,7 @@
 #include <unistd.h>
 
 #define MIC_RATE 16000
-#define MIC_BLOCK 800                /* 16000Hz × 0.05초 */
+#define MIC_BLOCK 800                /* 16000Hz × 0.05초 (= MIC_BLOCK_SEC) */
 
 static char g_calib_file[PATH_MAX + 32] = "mic_calib.json";
 
@@ -41,6 +41,33 @@ int mic_baseline(Mic *mc, double *out)
 
 int mic_ok(Mic *mc) { return atomic_load(&mc->ok); }
 void mic_track_baseline(Mic *mc, int on) { atomic_store(&mc->track_baseline, on); }
+
+void mic_watch_loud(Mic *mc, double thr, int hold_blocks, mic_loud_cb cb)
+{
+    pthread_mutex_lock(&mc->m);
+    mc->loud_thr = thr;
+    mc->loud_hold = hold_blocks < 1 ? 1 : hold_blocks;
+    mc->loud_run = 0;
+    mc->loud_fired = 0;
+    mc->loud_cb = cb;
+    mc->loud_watch = 1;
+    pthread_mutex_unlock(&mc->m);
+}
+
+void mic_set_loud_threshold(Mic *mc, double thr)
+{
+    pthread_mutex_lock(&mc->m);
+    mc->loud_thr = thr;                 /* 이어지던 연속 횟수는 유지 (다음 블록부터 새 기준으로 비교) */
+    pthread_mutex_unlock(&mc->m);
+}
+
+void mic_unwatch_loud(Mic *mc)
+{
+    pthread_mutex_lock(&mc->m);
+    mc->loud_watch = 0;
+    mc->loud_cb = NULL;
+    pthread_mutex_unlock(&mc->m);
+}
 
 static void *mic_loop(void *arg)
 {
@@ -72,13 +99,27 @@ static void *mic_loop(void *arg)
         }
         double rms = sqrt(sum / MIC_BLOCK) + 1e-9;
         double db = 20 * log10(rms / 32768);
+        mic_loud_cb fire = NULL;
+        double fire_thr = 0;
         pthread_mutex_lock(&mc->m);
         mc->db = db;
         if (atomic_load(&mc->track_baseline)) {     /* 평상시 주변 소음 수준 기억 */
             mc->baseline = mc->has_baseline ? 0.98 * mc->baseline + 0.02 * db : db;
             mc->has_baseline = 1;
         }
+        if (mc->loud_watch && !mc->loud_fired) {    /* 큰 소리 감시: 블록(50ms) 단위로 연속 횟수를 셈 */
+            if (db > mc->loud_thr) {
+                if (++mc->loud_run >= mc->loud_hold) {
+                    mc->loud_fired = 1;              /* 한 번만 알림 */
+                    fire = mc->loud_cb;
+                    fire_thr = mc->loud_thr;
+                }
+            } else {
+                mc->loud_run = 0;
+            }
+        }
         pthread_mutex_unlock(&mc->m);
+        if (fire) fire(db, fire_thr);               /* 잠금 밖에서 알림 */
     }
     return NULL;
 }
@@ -91,6 +132,9 @@ void mic_start(Mic *mc, const char *device)
     mc->pid = -1;
     atomic_store(&mc->ok, 0);
     atomic_store(&mc->track_baseline, 1);
+    mc->loud_watch = mc->loud_run = mc->loud_hold = mc->loud_fired = 0;
+    mc->loud_thr = 0;
+    mc->loud_cb = NULL;
     int po[2], pe[2];
     if (pipe2(po, O_CLOEXEC) < 0 || pipe2(pe, O_CLOEXEC) < 0) {
         log_msg("[마이크] 파이프 생성 실패");

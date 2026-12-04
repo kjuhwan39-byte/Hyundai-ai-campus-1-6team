@@ -9,11 +9,25 @@
 #include <string.h>
 #include <ctype.h>
 #include <time.h>
+#include <stdint.h>
 #include <unistd.h>
+#include <sys/eventfd.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 
 atomic_int g_stop = 0;
 volatile sig_atomic_t g_sigint = 0;
+volatile int g_wake_fd = -1;
+
+void wake_from_signal(void)
+{
+    int fd = g_wake_fd;
+    if (fd < 0) return;
+    int saved = errno;                  /* 시그널 핸들러 안 — errno 를 바꾸지 않게 */
+    uint64_t one = 1;
+    if (write(fd, &one, sizeof one) < 0) {}
+    errno = saved;
+}
 pthread_mutex_t g_out = PTHREAD_MUTEX_INITIALIZER;
 
 int stopping(void) { return atomic_load(&g_stop) || g_sigint; }
@@ -116,6 +130,16 @@ void evq_init(EvQueue *q)
     pthread_mutex_init(&q->m, NULL);
     cond_init_mono(&q->c);
     q->head = q->count = 0;
+    q->efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (q->efd < 0) log_msg("[이벤트][주의] eventfd 생성 실패: %s", strerror(errno));
+}
+
+int evq_fd(EvQueue *q) { return q->efd; }
+
+void evq_clear_fd(EvQueue *q)
+{
+    uint64_t v;
+    if (q->efd >= 0 && read(q->efd, &v, sizeof v) < 0) {}   /* 비어 있으면 EAGAIN — 무시 */
 }
 
 int evq_push(EvQueue *q, int type, const char *src, const char *arg)
@@ -132,8 +156,12 @@ int evq_push(EvQueue *q, int type, const char *src, const char *arg)
     e->src = src;
     snprintf(e->arg, sizeof e->arg, "%s", arg ? arg : "");
     q->count++;
-    pthread_cond_signal(&q->c);             /* 기다리는 orchestrator 깨우기 */
+    pthread_cond_signal(&q->c);             /* evq_pop() 으로 기다리는 쪽 깨우기 */
     pthread_mutex_unlock(&q->m);
+    if (q->efd >= 0) {                      /* epoll 로 기다리는 쪽 깨우기 */
+        uint64_t one = 1;
+        if (write(q->efd, &one, sizeof one) < 0) {}
+    }
     return 1;
 }
 
@@ -218,6 +246,17 @@ int run_capture(char *const argv[], char *buf, size_t size, double timeout)
     int st = 0;
     waitpid(pid, &st, 0);
     return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+}
+
+int pidfd_of(pid_t pid)
+{
+#ifdef SYS_pidfd_open
+    return (int)syscall(SYS_pidfd_open, pid, 0);
+#else
+    (void)pid;
+    errno = ENOSYS;
+    return -1;
+#endif
 }
 
 int proc_running(Proc *p)

@@ -38,7 +38,7 @@
 #include <string.h>
 #include <unistd.h>
 
-static void on_signal(int sig) { (void)sig; g_sigint = 1; }
+static void on_signal(int sig) { (void)sig; g_sigint = 1; wake_from_signal(); }   /* 기다리던 orchestrator 를 바로 깨움 */
 
 static void usage(const char *prog)
 {
