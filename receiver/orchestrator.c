@@ -18,7 +18,7 @@
  * 이벤트 기반 대기 (epoll):
  *   - orchestrator 는 epoll 하나로 [이벤트 큐의 eventfd] + [안내 음성 프로세스의 pidfd] 를 함께 기다림
  *   - 센서도 이벤트로: 마이크 스레드 → EV_LOUD (큰 소리 0.2초 연속), 진동 스레드 → EV_KNOCK (노크 인정)
- *   - 시간으로 하는 일(남은 시간 표시, 확인 시간 끝, 비상 LCD 1초 재출력)은 "다음 마감 시각"을 epoll 타임아웃으로
+ *   - 시간으로 하는 일(남은 시간 표시, 확인 시간 끝, 비상 LCD 1초 재출력)은 timerfd 를 "다음 마감 시각"(절대 시각)에 맞춰 둠
  *   - Ctrl+C 도 시그널 핸들러가 eventfd 를 깨워 바로 반응
  *   → 할 일이 없으면 잠들어 있고, 일이 생기는 순간 깨어남 (예전: 0.05초 / 0.2초마다 깨어나 확인)
  */
@@ -39,6 +39,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <sys/epoll.h>
+#include <sys/timerfd.h>
 
 static const char *STATE_NAME[] = {"IDLE", "ALERT", "EMERGENCY"};
 enum { CONF_NONE, CONF_VOICE, CONF_KNOCK };
@@ -58,7 +59,7 @@ enum {
 };
 
 /* epoll 로 기다리는 대상 */
-enum { SRC_QUEUE = 1, SRC_VOICE = 2 };
+enum { SRC_QUEUE = 1, SRC_VOICE = 2, SRC_TIMER = 4 };
 
 /* 허용되는 상태 전이 (상태도의 화살표와 같음). 이 표에 없는 전이는 fsm_set() 이 거부 */
 static const int FSM_ALLOWED[3][3] = {
@@ -84,7 +85,8 @@ static struct {
     int w_acked;                /* 이번 비상에서 ESP32가 w 를 확인했는지 */
     int w_inflight;             /* w 요청을 보내고 결과(OK/FAIL)를 기다리는 중 — 중복 요청 방지 */
     int release_pending;        /* e 를 보내고 ESP32 확인을 기다리는 중 (아직 EMERGENCY) */
-    int epfd;                   /* epoll — 이벤트 큐(eventfd) + 안내 음성 종료(pidfd) */
+    int epfd;                   /* epoll — 이벤트 큐(eventfd) + 안내 음성 종료(pidfd) + 마감 시각(timerfd) */
+    int tfd;                    /* timerfd (CLOCK_MONOTONIC, 절대 시각으로 설정) */
 } A;
 
 /* ---------------- 상태 변경 (유일한 창구) ---------------- */
@@ -276,17 +278,43 @@ static void handle_event(const EvMsg *ev)
     }
 }
 
-/* ---------------- epoll 대기 ---------------- */
-/* 이벤트 큐 · 안내 음성 종료를 함께 기다림. timeout < 0 이면 무한 대기 (일이 생길 때까지 잠듦)
- * 돌려주는 값: 깨운 원인 (SRC_* 비트 합, 0 = 시간 초과 또는 시그널) */
-static int wait_sources(double timeout)
+/* ---------------- epoll 대기 + timerfd ---------------- */
+/* timerfd 를 절대 시각 when(mono 초)에 울리도록 설정. when < 0 이면 해제
+ *   - 절대 시각(TFD_TIMER_ABSTIME): "지금부터 몇 ms" 로 바꾸는 과정이 없어 계산 · 반올림 오차가 쌓이지 않음
+ *   - ns 단위 (epoll_wait 타임아웃은 ms 단위) */
+static void timer_at(double when)
 {
-    int ms = timeout < 0 ? -1 : (int)ceil(timeout * 1000);
+    struct itimerspec its;
+    memset(&its, 0, sizeof its);            /* 0 = 해제 */
+    if (when >= 0) {
+        long long ns = (long long)ceil(when * 1e9);   /* 올림 → 마감 시각보다 일찍 울리지 않음 */
+        if (ns <= 0) ns = 1;                /* 0 은 "해제"라서 최소 1ns */
+        its.it_value.tv_sec = (time_t)(ns / 1000000000LL);
+        its.it_value.tv_nsec = (long)(ns % 1000000000LL);
+    }
+    timerfd_settime(A.tfd, TFD_TIMER_ABSTIME, &its, NULL);
+}
+
+/* 이벤트 큐 · 안내 음성 종료 · 마감 시각(deadline, 절대 시각, < 0 이면 없음) 중 하나가 생길 때까지 잠듦
+ * 돌려주는 값: 깨운 원인 (SRC_* 비트 합, 0 = 시그널) */
+static int wait_until(double deadline)
+{
+    int ms = -1;
+    if (A.tfd >= 0) {
+        timer_at(deadline);                 /* 시간은 timerfd 가 알려 줌 → epoll 은 무한 대기 */
+    } else if (deadline >= 0) {             /* timerfd 를 못 만든 경우에만 epoll 타임아웃(ms)으로 대체 */
+        double t = deadline - mono();
+        ms = t <= 0 ? 0 : (int)ceil(t * 1000);
+    }
     struct epoll_event evs[4];
     int n = epoll_wait(A.epfd, evs, 4, ms);  /* Ctrl+C 면 EINTR 또는 eventfd 로 바로 깨어남 */
     int got = 0;
     for (int i = 0; i < n; i++) got |= (int)evs[i].data.u32;
     if (got & SRC_QUEUE) evq_clear_fd(&A.events);   /* 알림을 지운 "다음에" 큐를 비움 → 놓치는 이벤트 없음 */
+    if (got & SRC_TIMER) {
+        uint64_t expired;
+        if (read(A.tfd, &expired, sizeof expired) < 0) {}
+    }
     return got;
 }
 
@@ -363,9 +391,8 @@ static int confirm(Proc *proc)
             report_confirm(&A.lcd, l2);
             snprintf(last_l2, sizeof last_l2, "%s", l2);
         }
-        /* 4) 일이 생길 때까지 잠듦: 이벤트(센서 · 키보드 · piA · ESP32) / 음성 종료 / 마감 시각 */
-        double t = deadline < 0 ? -1 : deadline - mono();
-        wait_sources(deadline < 0 ? -1 : (t < 0 ? 0 : t));
+        /* 4) 일이 생길 때까지 잠듦: 이벤트(센서 · 키보드 · piA · ESP32) / 음성 종료 / 마감 시각(timerfd) */
+        wait_until(deadline);
         /* 5) 들어온 이벤트 처리 — 센서 이벤트는 여기서 판정, 나머지는 handle_event (ALERT 기준) */
         EvMsg ev;
         while (result == CONF_NONE && evq_pop(&A.events, &ev, 0)) {
@@ -444,7 +471,8 @@ static void emergency_tick(void)
     if (now < A.next_redraw) return;
     if (now - A.emerg_t0 < 15) esp_poll_floor(&A.esp);   /* 가장 낮은 우선순위 — w / e 를 늦추지 않음 */
     report_emergency(&A.lcd, esp_floor(&A.esp));
-    A.next_redraw = now + 1.0;
+    A.next_redraw += 1.0;                   /* 절대 일정: 시작 시각 + 1초 × n (처리 시간만큼 밀리지 않음) */
+    if (A.next_redraw <= now) A.next_redraw = now + 1.0;   /* 크게 밀렸으면 놓친 회차는 건너뜀 */
 }
 
 /* 모든 스레드를 멈추고 깔끔하게 종료 */
@@ -471,6 +499,12 @@ void orch_init(const Args *a)
     if (A.epfd < 0 || epoll_add(evq_fd(&A.events), SRC_QUEUE) < 0)
         log_msg("[주의] epoll 준비 실패 — 이벤트 대기가 동작하지 않을 수 있음");
     g_wake_fd = evq_fd(&A.events);          /* Ctrl+C 때 시그널 핸들러가 이 eventfd 를 깨움 */
+    A.tfd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);   /* mono() 와 같은 시계 */
+    if (A.tfd < 0 || epoll_add(A.tfd, SRC_TIMER) < 0) {
+        log_msg("[주의] timerfd 준비 실패 — epoll 타임아웃(ms)으로 대체");
+        if (A.tfd >= 0) close(A.tfd);
+        A.tfd = -1;
+    }
 
     char err[256];
     if (!lcd_open(&A.lcd, err, sizeof err))
@@ -493,13 +527,8 @@ void orch_run(void)
     start_thread(keyboard_loop, NULL);
     report_ready(&A.lcd);
     while (A.running && !g_sigint) {
-        /* 평상시엔 이벤트가 올 때까지 무한 대기, 비상 중엔 다음 LCD 재출력 시각까지 */
-        double timeout = -1;
-        if (A.state == EMERGENCY) {
-            timeout = A.next_redraw - mono();
-            if (timeout < 0) timeout = 0;
-        }
-        wait_sources(timeout);
+        /* 평상시엔 이벤트가 올 때까지 무한 대기, 비상 중엔 다음 LCD 재출력 시각(timerfd)까지 */
+        wait_until(A.state == EMERGENCY ? A.next_redraw : -1);
         EvMsg ev;
         while (A.running && !g_sigint && evq_pop(&A.events, &ev, 0))
             handle_event(&ev);

@@ -28,6 +28,21 @@ static void json_str(FILE *f, const char *s)
     fputc('"', f);
 }
 
+/* 블록 하나를 측정값 배열에 추가 (번호가 건너뛰었으면 놓친 개수 기록, 배열이 가득 차면 늘림) */
+static void take_block(const MicBlock *b, unsigned long *seq, unsigned long *skipped,
+                       double **levels, size_t *n, size_t *cap)
+{
+    if (b->seq != *seq + 1) *skipped += b->seq - *seq - 1;
+    *seq = b->seq;
+    if (*n == *cap) {
+        double *nl = realloc(*levels, *cap * 2 * sizeof **levels);
+        if (!nl) return;                        /* 늘리지 못하면 이 블록은 버림 */
+        *levels = nl;
+        *cap *= 2;
+    }
+    (*levels)[(*n)++] = b->db;
+}
+
 /* ---------------- 보정 모드 ----------------
  * 안내 음성을 한 번 재생하면서 마이크에 들어오는 스피커 소리 크기를 측정 → 음성 중 기준값 저장
  * (조용한 상태에서 실행, 재생되는 동안 말하거나 벽을 치지 말 것) */
@@ -54,24 +69,25 @@ void run_calibrate(const Args *a)
     log_msg("[보정] 평소 소음 %.1f dBFS → 안내 음성 재생하며 측정 (말하거나 치지 마세요)", base);
     knock_reset(knock);
     knock_set_verbose(knock, 1);
+    /* PCM 블록을 번호 순서대로 하나씩 받아 기록 (예전: 50ms마다 "마지막 값"을 읽어 블록 중복 · 누락 가능) */
+    unsigned long seq = mic_latest_seq(mic), skipped = 0;
     Proc proc = play_async(path, a->speaker_device);
     size_t cap = 1024, n = 0;
     double *levels = malloc(cap * sizeof *levels);
-    while (proc_running(&proc) && !g_sigint) {
-        if (n == cap) levels = realloc(levels, (cap *= 2) * sizeof *levels);
-        levels[n++] = mic_db(mic);
-        sleep_s(0.05);
-    }
-    double t_end = mono();
-    while (mono() - t_end < VOICE_TAIL) {           /* 잔향까지 */
-        if (n == cap) levels = realloc(levels, (cap *= 2) * sizeof *levels);
-        levels[n++] = mic_db(mic);
-        sleep_s(0.05);
-    }
+    if (!levels) { log_msg("[보정] 메모리 부족"); atomic_store(&g_stop, 1); mic_stop(mic); _exit(1); }
+    MicBlock b;
+    while (proc_running(&proc) && !g_sigint)
+        if (mic_next_block(mic, seq, &b, 0.2)) take_block(&b, &seq, &skipped, &levels, &n, &cap);
+    /* 잔향: 음성이 끝난 뒤 VOICE_TAIL 만큼의 블록 (PCM 시간 기준 — 아직 도착 안 한 블록까지 기다림) */
+    int tail = (int)ceil(VOICE_TAIL / MIC_BLOCK_SEC - 1e-9);
+    for (int k = 0; k < tail && !g_sigint; k++)
+        if (mic_next_block(mic, seq, &b, 1.0)) take_block(&b, &seq, &skipped, &levels, &n, &cap);
     if (g_sigint) { proc_terminate(&proc); atomic_store(&g_stop, 1); mic_stop(mic); log_msg("[보정] 취소"); _exit(1); }
-    size_t hold = (size_t)(LOUD_HOLD / 0.05);
+    log_msg("[보정] PCM 블록 %zu개 측정 (= %.2f초 분량)%s", n, n * MIC_BLOCK_SEC, skipped ? " — 일부 블록을 놓침" : "");
+    if (skipped) log_msg("[보정][주의] 블록 %lu개를 놓침 (처리 지연) — 다시 측정 권장", skipped);
+    size_t hold = (size_t)ceil(LOUD_HOLD / MIC_BLOCK_SEC - 1e-9);   /* 0.2초 = 블록 4개 */
     if (hold < 1) hold = 1;
-    /* 0.2초 이상 '계속' 넘어야 인정되므로, 0.2초 구간의 최솟값 중 최대 = 오인정될 수 있는 최대 크기 */
+    /* 0.2초 이상 '계속' 넘어야 인정되므로, 연속 블록 hold 개 구간의 최솟값 중 최대 = 오인정될 수 있는 최대 크기 */
     double sustained = -100, peak = -100;
     if (n) {
         size_t windows = n >= hold ? n - hold + 1 : 1;
@@ -140,7 +156,10 @@ void run_test(const Args *a)
     Knock *knock = knock_open(PIN_VIB, a->vib_active_low);
     knock_set_verbose(knock, 1);
     log_msg("마이크 음량 / 진동 감지 표시 중 (Ctrl+C 종료) — 소리 지르기, 벽 두드리기를 해보세요");
+    log_msg("  '블록간격' = 마이크 블록(50ms)이 도착하는 간격의 최댓값 (1초마다 갱신, 50ms 근처면 정상)");
+    double gap_ms = 0, gap_t = mono();
     while (!g_sigint) {
+        if (mono() - gap_t >= 1.0) { gap_ms = mic_take_max_gap(&g_mic) * 1000; gap_t = mono(); }
         double db = mic_db(&g_mic);
         int nb = (int)((db + 60) / 2);
         if (nb < 0) nb = 0;
@@ -150,10 +169,10 @@ void run_test(const Args *a)
         bar[nb] = '\0';
         pthread_mutex_lock(&g_out);
         if (knock)
-            printf("\r  마이크 %6.1f dBFS %-30s | 진동핀 %d | 펄스 %ld | 노크 %d  ", db, bar,
+            printf("\r  마이크 %6.1f dBFS %-30s 블록간격 %3.0fms | 진동핀 %d | 펄스 %ld | 노크 %d  ", db, bar, gap_ms,
                    knock_level(knock), knock_total_pulses(knock), knock_count(knock));
         else
-            printf("\r  마이크 %6.1f dBFS %-30s | 진동센서 없음  ", db, bar);
+            printf("\r  마이크 %6.1f dBFS %-30s 블록간격 %3.0fms | 진동센서 없음  ", db, bar, gap_ms);
         fflush(stdout);
         pthread_mutex_unlock(&g_out);
         sleep_s(0.1);

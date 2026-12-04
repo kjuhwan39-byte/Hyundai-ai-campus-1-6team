@@ -46,6 +46,7 @@
 /* ---------------- audio (마이크) ---------------- */
 #define MIC_DB (-43.0)              /* 큰 소리 기준(dBFS) — 음성이 안 나올 때 */
 #define MIC_DB_VOICE_DEFAULT (-20.0)/* 안내 음성이 나오는 동안의 기준 (--calibrate 로 보정 가능) */
+#define MIC_PERIOD_US 50000         /* arecord 전달 주기(µs) — 블록(50ms)과 맞춤. 0 이면 arecord 기본값(보통 약 125ms 단위로 몰아서 옴) */
 
 /* ---------------- voice (스피커) ---------------- */
 #define BEEP_WAV "/tmp/piB_beep.wav"

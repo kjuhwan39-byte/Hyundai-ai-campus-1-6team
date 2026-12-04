@@ -14,8 +14,7 @@
 #include <string.h>
 #include <unistd.h>
 
-#define MIC_RATE 16000
-#define MIC_BLOCK 800                /* 16000Hz × 0.05초 (= MIC_BLOCK_SEC) */
+#define MIC_BLOCK MIC_BLOCK_SAMPLES   /* 16000Hz × 0.05초 (= MIC_BLOCK_SEC) */
 
 static char g_calib_file[PATH_MAX + 32] = "mic_calib.json";
 
@@ -40,6 +39,39 @@ int mic_baseline(Mic *mc, double *out)
 }
 
 int mic_ok(Mic *mc) { return atomic_load(&mc->ok); }
+
+unsigned long mic_latest_seq(Mic *mc)
+{
+    pthread_mutex_lock(&mc->m);
+    unsigned long s = mc->seq;
+    pthread_mutex_unlock(&mc->m);
+    return s;
+}
+
+int mic_next_block(Mic *mc, unsigned long after_seq, MicBlock *out, double timeout)
+{
+    struct timespec dl = deadline_after(timeout);
+    pthread_mutex_lock(&mc->m);
+    while (mc->seq <= after_seq && !stopping())
+        if (pthread_cond_timedwait(&mc->c, &mc->m, &dl) == ETIMEDOUT) break;
+    int got = mc->seq > after_seq;
+    if (got) {
+        unsigned long want = after_seq + 1;
+        if (mc->seq - want >= MIC_RING) want = mc->seq - MIC_RING + 1;   /* 너무 늦게 읽어 덮어써짐 → 남은 것 중 가장 오래된 것 */
+        *out = mc->ring[want % MIC_RING];
+    }
+    pthread_mutex_unlock(&mc->m);
+    return got;
+}
+
+double mic_take_max_gap(Mic *mc)
+{
+    pthread_mutex_lock(&mc->m);
+    double g = mc->gap_max;
+    mc->gap_max = 0;
+    pthread_mutex_unlock(&mc->m);
+    return g;
+}
 void mic_track_baseline(Mic *mc, int on) { atomic_store(&mc->track_baseline, on); }
 
 void mic_watch_loud(Mic *mc, double thr, int hold_blocks, mic_loud_cb cb)
@@ -99,15 +131,23 @@ static void *mic_loop(void *arg)
         }
         double rms = sqrt(sum / MIC_BLOCK) + 1e-9;
         double db = 20 * log10(rms / 32768);
+        double t = mono();
         mic_loud_cb fire = NULL;
         double fire_thr = 0;
         pthread_mutex_lock(&mc->m);
         mc->db = db;
+        if (mc->seq) {                               /* 도착 간격 기록 (점검용) */
+            double gap = t - mc->ring[mc->seq % MIC_RING].t;
+            if (gap > mc->gap_max) mc->gap_max = gap;
+        }
+        mc->seq++;                                   /* 블록 번호 + 도착 시각 */
+        mc->ring[mc->seq % MIC_RING] = (MicBlock){mc->seq, t, db};
+        pthread_cond_broadcast(&mc->c);
         if (atomic_load(&mc->track_baseline)) {     /* 평상시 주변 소음 수준 기억 */
             mc->baseline = mc->has_baseline ? 0.98 * mc->baseline + 0.02 * db : db;
             mc->has_baseline = 1;
         }
-        if (mc->loud_watch && !mc->loud_fired) {    /* 큰 소리 감시: 블록(50ms) 단위로 연속 횟수를 셈 */
+        if (mc->loud_watch && !mc->loud_fired) {    /* 큰 소리 감시: PCM 블록(50ms) 단위로 연속 횟수를 셈 — 도착 시각과 무관 */
             if (db > mc->loud_thr) {
                 if (++mc->loud_run >= mc->loud_hold) {
                     mc->loud_fired = 1;              /* 한 번만 알림 */
@@ -127,6 +167,9 @@ static void *mic_loop(void *arg)
 void mic_start(Mic *mc, const char *device)
 {
     pthread_mutex_init(&mc->m, NULL);
+    cond_init_mono(&mc->c);
+    mc->seq = 0;
+    mc->gap_max = 0;
     mc->db = -100.0;
     mc->has_baseline = 0;
     mc->pid = -1;
@@ -140,13 +183,15 @@ void mic_start(Mic *mc, const char *device)
         log_msg("[마이크] 파이프 생성 실패");
         return;
     }
-    char rate[16];
+    char rate[16], period[24];
     snprintf(rate, sizeof rate, "%d", MIC_RATE);
-    char *argv[12];
+    snprintf(period, sizeof period, "--period-time=%d", MIC_PERIOD_US);
+    char *argv[14];
     int i = 0;
     argv[i++] = "arecord"; argv[i++] = "-q"; argv[i++] = "-f"; argv[i++] = "S16_LE";
     argv[i++] = "-c"; argv[i++] = "1"; argv[i++] = "-r"; argv[i++] = rate;
     argv[i++] = "-t"; argv[i++] = "raw";
+    if (MIC_PERIOD_US > 0) argv[i++] = period;   /* 블록(50ms) 단위로 바로바로 받기 — 지원 안 되면 가장 가까운 값으로 설정됨 */
     if (device) { argv[i++] = "-D"; argv[i++] = (char *)device; }
     argv[i] = NULL;
     pid_t pid = spawn(argv, po[1], pe[1], 1);
