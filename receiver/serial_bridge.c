@@ -5,9 +5,15 @@
  *   [쓰기 스레드] esp_worker : 큐에서 하나씩 꺼내 전송. w / e 는 ACK 확인 + 재전송 + 결과 알림
  *
  *   잠금은 역할별로 나눔 (오래 잡는 일이 있어도 다른 쪽이 기다리지 않게)
- *     fd_m  : 시리얼 포트 열기/닫기 ↔ 쓰기
+ *     fd_m  : e->fd 값 자체 (읽기 · 바꾸기 · 복제하는 순간만)
  *     q_m   : 보내기 큐 (아주 짧게만 잡음 → esp_send() 는 절대 오래 걸리지 않음)
  *     ack_m : 응답 카운터
+ *
+ *   Critical Section 최소화 (fd_m):
+ *     - 쓰기: 잠금 안에서는 fd 를 dup() 으로 복제만 하고, write() · poll(POLLOUT) 대기는 잠금 밖에서 복제본으로 함
+ *       (예전: 잠금을 쥔 채 쓰기 + 최대 ESP_WRITE_TIMEOUT 대기 → 그동안 읽기 스레드도 멈춤)
+ *     - 닫기: 잠금 안에서는 e->fd 를 -1 로 떼어내기만 하고, close() 는 잠금 밖에서 함
+ *     - 복제본은 원본이 닫혀도 같은 장치를 가리키므로, 쓰는 도중 fd 번호가 다른 파일에 재사용될 걱정이 없음
  */
 #include "common.h"
 #include "config.h"
@@ -94,10 +100,11 @@ static int esp_open(Esp *e)
 
 static void esp_reconnect(Esp *e)
 {
-    pthread_mutex_lock(&e->fd_m);
-    if (e->fd >= 0) close(e->fd);
+    pthread_mutex_lock(&e->fd_m);           /* Critical Section: fd 떼어내기만 */
+    int old = e->fd;
     e->fd = -1;
     pthread_mutex_unlock(&e->fd_m);
+    if (old >= 0) close(old);               /* 닫기는 잠금 밖에서 (tty close 는 남은 출력을 기다릴 수 있음) */
     log_msg("[ESP] 연결 대기 중... (USB 케이블 확인)");
     while (!stopping()) {
         if (esp_open(e)) {
@@ -212,43 +219,54 @@ static void *esp_reader(void *arg)
 
 static int needs_ack(const char *cmd) { return strcmp(cmd, "w") == 0 || strcmp(cmd, "e") == 0; }
 
-/* 한 줄 쓰기. 연결이 끊겨 있으면 최대 wait 초 재연결을 기다림 (wait 0 = 기다리지 않음). 성공 1 */
+/* 한 줄 쓰기. 연결이 끊겨 있으면 최대 wait 초 재연결을 기다림 (wait 0 = 기다리지 않음). 성공 1
+ *   fd_m 은 "fd 확인 + 복제"하는 순간만 잡음. 쓰기 · 쓰기 대기(최대 ESP_WRITE_TIMEOUT)는 잠금 밖에서 복제본으로 */
 static int esp_write_line(Esp *e, const char *cmd, double wait, int quiet)
 {
     char buf[ESP_CMD_LEN + 2];
-    int n = snprintf(buf, sizeof buf, "%s\n", cmd);
+    int n = snprintf(buf, sizeof buf, "%s\n", cmd);          /* 준비는 잠금 전에 */
     struct timespec dl = deadline_after(wait);
+
+    /* ---- Critical Section: 연결 확인 + fd 복제만 ---- */
     pthread_mutex_lock(&e->fd_m);
-    while (e->fd < 0 && wait > 0 && !stopping())
+    while (e->fd < 0 && wait > 0 && !stopping())              /* cond_timedwait 는 기다리는 동안 잠금을 놓음 */
         if (pthread_cond_timedwait(&e->fd_c, &e->fd_m, &dl) == ETIMEDOUT) break;
-    if (e->fd < 0) {
-        pthread_mutex_unlock(&e->fd_m);
-        if (!quiet)
-            log_msg("[ESP] 연결 끊김 상태 — '%s' 전송 못 함%s", cmd, wait > 0 ? " (재연결 대기 시간 초과)" : "");
+    int fd = -1, dup_err = 0;
+    if (e->fd >= 0) {
+        fd = fcntl(e->fd, F_DUPFD_CLOEXEC, 0);                /* 복제본: 원본이 닫혀도 유효, O_NONBLOCK 등 설정은 공유 */
+        if (fd < 0) dup_err = errno;
+    }
+    pthread_mutex_unlock(&e->fd_m);
+    /* ---- 여기부터 잠금 없음 ---- */
+
+    if (fd < 0) {
+        if (!quiet) {
+            if (dup_err) log_msg("[ESP] '%s' 전송 실패: fd 복제 실패 (%s)", cmd, strerror(dup_err));
+            else log_msg("[ESP] 연결 끊김 상태 — '%s' 전송 못 함%s", cmd, wait > 0 ? " (재연결 대기 시간 초과)" : "");
+        }
         return 0;
     }
-    int off = 0;
+    int off = 0, ok = 1;
     double t0 = mono();
     while (off < n) {
-        ssize_t w = write(e->fd, buf + off, n - off);
+        ssize_t w = write(fd, buf + off, n - off);
         if (w > 0) { off += w; continue; }
         if (w < 0 && errno != EAGAIN && errno != EINTR) {
-            int er = errno;
-            pthread_mutex_unlock(&e->fd_m);
-            if (!quiet) log_msg("[ESP] '%s' 전송 실패: %s", cmd, strerror(er));
-            return 0;
+            if (!quiet) log_msg("[ESP] '%s' 전송 실패: %s", cmd, strerror(errno));
+            ok = 0;
+            break;
         }
         double left = ESP_WRITE_TIMEOUT - (mono() - t0);
         if (left <= 0) {
-            pthread_mutex_unlock(&e->fd_m);
             if (!quiet) log_msg("[ESP] '%s' 전송 실패: 시간 초과", cmd);
-            return 0;
+            ok = 0;
+            break;
         }
-        struct pollfd pf = {e->fd, POLLOUT, 0};
-        poll(&pf, 1, (int)(left * 1000) + 1);
+        struct pollfd pf = {fd, POLLOUT, 0};
+        poll(&pf, 1, (int)(left * 1000) + 1);                 /* 여기서 막혀도 읽기 스레드는 계속 돎 */
     }
-    pthread_mutex_unlock(&e->fd_m);
-    return 1;
+    close(fd);                                                /* 복제본만 닫음 (원본은 읽기 스레드 소관) */
+    return ok;
 }
 
 static unsigned long ack_count(Esp *e, int release)
@@ -420,8 +438,9 @@ void esp_close(Esp *e)
     esp_send(e, "s");
     if (!esp_flush(e, 1.0))
         log_msg("[ESP] 종료 전 남은 명령을 다 보내지 못함");
-    pthread_mutex_lock(&e->fd_m);
-    if (e->fd >= 0) close(e->fd);
+    pthread_mutex_lock(&e->fd_m);           /* Critical Section: fd 떼어내기만 */
+    int old = e->fd;
     e->fd = -1;
     pthread_mutex_unlock(&e->fd_m);
+    if (old >= 0) close(old);               /* 닫기는 잠금 밖에서 */
 }
