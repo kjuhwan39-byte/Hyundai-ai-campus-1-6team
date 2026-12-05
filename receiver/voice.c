@@ -107,7 +107,7 @@ Proc play_async(const char *path, const char *device)
     if (device) { argv[i++] = "-D"; argv[i++] = (char *)device; }
     argv[i++] = (char *)path;
     argv[i] = NULL;
-    pid_t pid = spawn(argv, -1, -1, 0);
+    pid_t pid = spawn_task(argv, -1, -1, 0, TASK_APLAY);   /* orchestrator(CPU 1 · FIFO)가 띄우므로 CPU 0 · 일반으로 직접 지정 */
     if (pid < 0) {
         log_msg("[스피커] 재생 실패: aplay 실행 불가 (%s)", strerror(errno));
         return p;

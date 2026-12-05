@@ -140,8 +140,8 @@ Knock *knock_open(int pin, int active_low)
     Knock *k = calloc(1, sizeof *k);
     if (!k) { close(fd); return NULL; }
     k->fd = fd;
-    pthread_mutex_init(&k->m, NULL);
-    start_thread(knock_loop, k);
+    mutex_init_pi(&k->m);                        /* 진동 스레드(FIFO 35) ↔ orchestrator */
+    start_task(knock_loop, k, TASK_KNOCK);
     return k;
 }
 

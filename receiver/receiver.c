@@ -106,5 +106,5 @@ void receiver_start(int port, receiver_cb on_danger)
 {
     g_port = port;
     g_on_danger = on_danger;
-    start_thread(udp_loop, NULL);             /* 수신과 끊김 감시를 한 스레드에서 */
+    start_task(udp_loop, NULL, TASK_UDP);     /* 수신과 끊김 감시를 한 스레드에서 */
 }

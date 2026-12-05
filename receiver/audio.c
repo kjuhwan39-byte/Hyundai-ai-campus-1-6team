@@ -166,7 +166,7 @@ static void *mic_loop(void *arg)
 
 void mic_start(Mic *mc, const char *device)
 {
-    pthread_mutex_init(&mc->m, NULL);
+    mutex_init_pi(&mc->m);                       /* 마이크 스레드(FIFO 25) ↔ orchestrator · 보정 모드 */
     cond_init_mono(&mc->c);
     mc->seq = 0;
     mc->gap_max = 0;
@@ -194,7 +194,7 @@ void mic_start(Mic *mc, const char *device)
     if (MIC_PERIOD_US > 0) argv[i++] = period;   /* 블록(50ms) 단위로 바로바로 받기 — 지원 안 되면 가장 가까운 값으로 설정됨 */
     if (device) { argv[i++] = "-D"; argv[i++] = (char *)device; }
     argv[i] = NULL;
-    pid_t pid = spawn(argv, po[1], pe[1], 1);
+    pid_t pid = spawn_task(argv, po[1], pe[1], 1, TASK_ARECORD);   /* main 스레드(CPU 1)가 띄우므로 CPU 2 를 직접 지정 */
     close(po[1]);
     close(pe[1]);
     if (pid < 0) {
@@ -207,7 +207,7 @@ void mic_start(Mic *mc, const char *device)
     mc->out_fd = po[0];
     mc->err_fd = pe[0];
     log_msg("[마이크] 장치: %s", device ? device : "기본 장치");
-    start_thread(mic_loop, mc);
+    start_task(mic_loop, mc, TASK_MIC);
 }
 
 void mic_stop(Mic *mc)

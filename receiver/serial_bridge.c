@@ -355,9 +355,9 @@ void esp_init(Esp *e, int no_esp, const char *port, esp_notify_cb notify)
     e->notify = notify;
     e->fd = -1;
     e->connected_once = 0;
-    pthread_mutex_init(&e->fd_m, NULL);
-    pthread_mutex_init(&e->q_m, NULL);
-    pthread_mutex_init(&e->ack_m, NULL);
+    mutex_init_pi(&e->fd_m);                /* 우선순위 상속 — 쓰기(FIFO 40) · 읽기(FIFO 20) · orchestrator(FIFO 30) */
+    mutex_init_pi(&e->q_m);
+    mutex_init_pi(&e->ack_m);
     cond_init_mono(&e->fd_c);
     cond_init_mono(&e->q_c);
     cond_init_mono(&e->ack_c);
@@ -368,8 +368,8 @@ void esp_init(Esp *e, int no_esp, const char *port, esp_notify_cb notify)
     if (no_esp) return;
     if (!esp_open(e))
         log_msg("[ESP] ESP32를 찾을 수 없음 (/dev/ttyUSB*, /dev/ttyACM*) — 연결될 때까지 계속 찾음");
-    start_thread(esp_reader, e);
-    start_thread(esp_worker, e);
+    start_task(esp_reader, e, TASK_ESP_RX);
+    start_task(esp_worker, e, TASK_ESP_TX);
 }
 
 static int esp_enqueue(Esp *e, const char *cmd, int ack)

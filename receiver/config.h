@@ -57,8 +57,54 @@
 #define LOG_SLOTS 256               /* 로그 큐 칸 수 — 가장 바쁜 순간에 몰리는 줄 수보다 넉넉하게 */
 #define LOG_LINE 1024               /* 한 줄 최대 바이트 (넘으면 잘림). 큐 전체 = 256 × 1KB = 256KB */
 #define LOG_BATCH 65536             /* 로그 스레드가 한 번에 모아서 내보내는 크기 */
-#define LOG_CPU (-1)                /* 로그 스레드를 고정할 CPU 번호. -1 = 고정 안 함
-                                       (개선 ⑨ CPU 코어 분리를 적용하면 0 = CORE_SYS 로 바꿀 것) */
+                                    /* 로그 스레드의 코어 · 우선순위는 아래 작업 표(TASK_LOG)에서 정함 */
+
+/* ---------------- 작업 배치 (개선 ⑧ 우선순위 + ⑨ CPU 코어 분리) ----------------
+ * 리눅스 스케줄러는 코어마다 따로 줄을 세움 → 우선순위는 "같은 코어 안"에서만 경쟁
+ * 그래서 어디서 돌지(코어)와 누가 먼저 돌지(우선순위)를 이 표 하나에서 같이 정함
+ *   rt   : SCHED_FIFO 실시간 우선순위 (1~99, 클수록 먼저). 0 = 일반 스케줄링(SCHED_OTHER)
+ *          짧게 깨어났다 바로 잠드는 이벤트 기반 스레드(개선 ④)에만 줄 것.
+ *          커널 인터럽트 처리 스레드(50 근처)보다 낮게 → USB(ESP32 · 마이크 · 스피커) 처리를 밀어내지 않음
+ *   nice : 일반 스케줄링일 때의 양보 정도 (-20 ~ 19, 작을수록 먼저)
+ *   FIFO 와 음수 nice 는 root 또는 CAP_SYS_NICE 권한 필요 — 없으면 경고만 남기고 일반 스케줄링으로 동작
+ * 코어 번호는 빌드 옵션으로도 바꿀 수 있음 (예: 코어가 2개인 PC에서 시험할 때 -DCORE_MIC=1 -DCORE_KNOCK=1) */
+#ifndef CORE_SYS
+#define CORE_SYS   0                /* OS · 인터럽트(USB · Wi-Fi · GPIO, 기본으로 CPU 0에서 처리) + 느긋한 작업 */
+#endif
+#ifndef CORE_CTRL
+#define CORE_CTRL  1                /* 판단 · 통신 */
+#endif
+#ifndef CORE_MIC
+#define CORE_MIC   2                /* 마이크 */
+#endif
+#ifndef CORE_KNOCK
+#define CORE_KNOCK 3                /* 진동 센서 (단독) */
+#endif
+
+enum { TASK_ORCH, TASK_ESP_TX, TASK_ESP_RX, TASK_UDP, TASK_KNOCK, TASK_MIC, TASK_ARECORD, TASK_APLAY,
+       TASK_LCD, TASK_KEYBOARD, TASK_LOG, TASK_COUNT };
+#define TASK_NONE (-1)              /* 배치하지 않음 (만든 스레드의 설정을 물려받음) */
+
+typedef struct {
+    const char *name;               /* 스레드 이름 (top -H, ps -L 에 보임, 15자 이내) */
+    int cpu, rt, nice;
+} TaskConf;
+
+/* 순위는 ① 안전 영향 → ② 허용 지연(잃는가, 늦을 뿐인가) → ③ 실행 형태(짧게 깨어나는가) 순으로 판단 */
+static const TaskConf TASKS[TASK_COUNT] __attribute__((unused)) = {
+    /*                  이름            코어         rt   nice      순위 · 이유 */
+    [TASK_ESP_TX]   = {"piB-esp-tx",   CORE_CTRL,  40,    0},   /* 1  w/e 전송 — 엘리베이터를 실제로 멈추는 마지막 단계 */
+    [TASK_KNOCK]    = {"piB-knock",    CORE_KNOCK, 35,    0},   /* 2  늦게 읽으면 커널 엣지 버퍼(라인당 16개)가 넘쳐 노크를 놓침 */
+    [TASK_ORCH]     = {"piB_main",     CORE_CTRL,  30,    0},   /* 3  모든 판단 · 상태 전이 (main 스레드 — 프로세스 이름이라 바꾸지 않음) */
+    [TASK_MIC]      = {"piB-mic",      CORE_MIC,   25,    0},   /* 4  PCM 시간 기준 판정(⑤) — 늦어도 정확, 인정만 늦어짐 */
+    [TASK_ESP_RX]   = {"piB-esp-rx",   CORE_CTRL,  20,    0},   /* 5  ACK · 층 수신 — 커널 시리얼 버퍼가 있어 잃지 않음 */
+    [TASK_UDP]      = {"piB-udp",      CORE_CTRL,  15,    0},   /* 6  piA 신호 — 0.1초마다 다시 옴 */
+    [TASK_ARECORD]  = {"arecord",      CORE_MIC,    0,  -10},   /* 7  ALSA 버퍼(약 0.5초)를 넘기면 녹음이 끊김 */
+    [TASK_APLAY]    = {"aplay",        CORE_SYS,    0,   -5},   /* 8  안내 음성이 끊기면 사람이 알아듣지 못함 */
+    [TASK_LCD]      = {"piB-lcd",      CORE_SYS,    0,    0},   /* 9  한 화면 0.1초 — 실시간에 부적합, 비상 중엔 1초마다 다시 그림 */
+    [TASK_KEYBOARD] = {"piB-keyboard", CORE_SYS,    0,    5},   /* 10 사람 입력 */
+    [TASK_LOG]      = {"piB-log",      CORE_SYS,    0,   10},   /* 11 ⑦ 덕분에 늦어도 다른 작업에 영향 없음 */
+};
 
 /* ---------------- 명령행 옵션 ---------------- */
 typedef struct {
@@ -75,6 +121,7 @@ typedef struct {
     double mic_db_voice;
     int calibrate, mic_auto, vib_active_low, test;
     int sync_log;               /* --sync-log: 로그를 예전처럼 바로 출력 (디버깅 · 비교용) */
+    int no_rt;                  /* --no-rt: 코어 고정 · 우선순위 설정을 끔 (전후 비교용) */
 } Args;
 
 #endif

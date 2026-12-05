@@ -38,7 +38,18 @@ void log_raw(const char *fmt, ...) __attribute__((format(printf, 1, 2)));   /* �
 int log_flush(double timeout);            /* 큐에 남은 로그가 다 출력될 때까지 대기. 다 나갔으면 1 — _exit 전에 반드시 호출 */
 
 char *strip(char *s);
-void start_thread(void *(*fn)(void *), void *arg);
+void start_thread(void *(*fn)(void *), void *arg);  /* 배치 없이 시작 (= start_task(fn, arg, TASK_NONE)) */
+
+/* 작업 배치 (개선 ⑧ 우선순위 + ⑨ CPU 코어 분리) — 작업마다의 코어 · 우선순위 표는 config.h 의 TASKS
+ *   스레드     : start_task()   — 스레드가 시작하자마자 자기 자신을 표대로 설정
+ *   main 스레드 : task_apply_self(TASK_ORCH) — main() 에서 직접
+ *   외부 프로그램: spawn_task()   — fork 직후 자식에서 설정한 뒤 exec (자식은 부모의 코어 · 우선순위를 물려받기 때문)
+ *   "느려도 멈추지 않게": 코어가 없거나 권한이 없으면 경고만 남기고 그 설정 없이 계속 동작 */
+void task_init(int enabled);                 /* main 에서 한 번, 다른 스레드를 만들기 전에. enabled=0 (--no-rt) 이면 이름만 붙임 */
+void task_apply_self(int task);              /* 부른 스레드를 표대로 설정: 이름 · 코어 · FIFO 또는 nice */
+int start_task(void *(*fn)(void *), void *arg, int task);   /* 스레드 시작 + 배치. 성공 1 */
+pid_t spawn_task(char *const argv[], int out_fd, int err_fd, int new_session, int task);   /* 외부 프로그램 실행 + 배치 */
+void mutex_init_pi(pthread_mutex_t *m);      /* 우선순위 상속 mutex — 실시간 스레드와 일반 스레드가 같이 쓰는 잠금용 */
 
 /* 조건 변수 공통 도구 (Event, 이벤트 큐, LCD 스레드가 같이 씀) */
 void cond_init_mono(pthread_cond_t *c);           /* 단조 시계 기준 조건 변수 (시스템 시간이 바뀌어도 영향 없음) */
@@ -83,7 +94,7 @@ int evq_fd(EvQueue *q);                                               /* epoll �
 void evq_clear_fd(EvQueue *q);                                        /* eventfd 알림 지우기 (깨어난 뒤, 꺼내기 전에 호출) */
 
 /* 외부 프로그램 실행 (subprocess 대신) */
-pid_t spawn(char *const argv[], int out_fd, int err_fd, int new_session);
+pid_t spawn(char *const argv[], int out_fd, int err_fd, int new_session);   /* = spawn_task(..., TASK_NONE) */
 int run_capture(char *const argv[], char *buf, size_t size, double timeout);
 int pidfd_of(pid_t pid);         /* 프로세스가 끝나면 읽을 수 있게 되는 fd (리눅스 5.3+). 지원 안 되면 -1 */
 

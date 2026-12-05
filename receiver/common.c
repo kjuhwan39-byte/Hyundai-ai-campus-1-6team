@@ -5,14 +5,17 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <sched.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
 #include <time.h>
 #include <stdint.h>
 #include <unistd.h>
 #include <sys/eventfd.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 
@@ -70,7 +73,7 @@ static struct {
     int head, count;                /* count = 아직 출력이 끝나지 않은 칸 (출력 중인 칸 포함) */
     unsigned long dropped;          /* 큐가 가득 차서 버린 줄 수 (로그 스레드가 알리고 0으로) */
     atomic_int async;               /* 1 = 로그 스레드 동작 중 */
-} L = {.m = PTHREAD_MUTEX_INITIALIZER};
+} L;                                /* L.m 은 log_start() 에서 우선순위 상속 mutex 로 초기화 (그 전엔 쓰지 않음) */
 
 static pthread_mutex_t g_out = PTHREAD_MUTEX_INITIALIZER;   /* 동기 출력(로그 스레드 시작 전 · --sync-log) 전용 */
 
@@ -150,19 +153,11 @@ void log_raw(const char *fmt, ...)
     va_end(ap);
 }
 
-/* 로그 스레드 (소비자) */
+/* 로그 스레드 (소비자) — 이름 · 코어 · nice 는 start_task(TASK_LOG) 가 작업 표대로 설정 */
 static void *log_loop(void *arg)
 {
     (void)arg;
     static char batch[LOG_BATCH];                   /* 여러 줄을 모아 write() 한 번으로 */
-    pthread_setname_np(pthread_self(), "piB-log");  /* top -H, ps -L 에서 보이는 이름 */
-    if (LOG_CPU >= 0) {                             /* 개선 ⑨: 시스템 코어에 고정 */
-        cpu_set_t set;
-        CPU_ZERO(&set);
-        CPU_SET(LOG_CPU, &set);
-        int er = pthread_setaffinity_np(pthread_self(), sizeof set, &set);
-        if (er) log_msg("[로그][주의] CPU %d 고정 실패: %s", LOG_CPU, strerror(er));
-    }
     for (;;) {
         /* ① 몇 칸 쌓였는지만 확인 (없으면 잠듦 — CPU 사용 없음) */
         pthread_mutex_lock(&L.m);
@@ -211,14 +206,13 @@ static void *log_loop(void *arg)
 void log_start(int sync_mode)
 {
     if (sync_mode || atomic_load(&L.async)) return;     /* 동기 모드 유지 / 이미 시작됨 */
+    mutex_init_pi(&L.m);                                /* 실시간 스레드(노크 등)와 로그 스레드(nice 10)가 같이 씀 */
     pthread_cond_init(&L.has_new, NULL);
     cond_init_mono(&L.drained);
-    pthread_t th;
-    if (pthread_create(&th, NULL, log_loop, NULL) != 0) {
+    if (!start_task(log_loop, NULL, TASK_LOG)) {
         log_msg("[로그][주의] 로그 스레드 생성 실패 — 동기 출력으로 동작");
         return;
     }
-    pthread_detach(th);
     atomic_store(&L.async, 1);                          /* 이후 log_msg 는 큐로 */
 }
 
@@ -241,13 +235,174 @@ char *strip(char *s)
     return s;
 }
 
-void start_thread(void *(*fn)(void *), void *arg)
+/* ======================= 작업 배치 (개선 ⑧ 우선순위 + ⑨ CPU 코어 분리) =======================
+ *
+ *   작업 표(config.h TASKS) ──▶ task_apply_self()  : 지금 스레드를 표대로 (이름 → 코어 → FIFO 또는 nice)
+ *                          ├─▶ start_task()       : 새 스레드가 시작하자마자 task_apply_self()
+ *                          └─▶ spawn_task()       : fork 직후 자식에서 설정 → exec
+ *
+ *   - 실시간(FIFO) 스레드에는 SCHED_RESET_ON_FORK 를 같이 켬
+ *     → 이 스레드가 만드는 스레드 · 자식 프로세스는 실시간 우선순위를 물려받지 않고 일반으로 시작
+ *   - "느려도 멈추지 않게": 없는 코어 / 권한 없음 → 경고만 남기고 그 설정 없이 계속 동작 */
+
+static atomic_int g_task_on;                /* 1 = 배치 켬 (--no-rt 이면 0) */
+static cpu_set_t g_cpus;                    /* 시작할 때 이 프로그램이 쓸 수 있던 코어 */
+static int g_can_rt = 1, g_can_nice = 1;    /* 권한 시험 결과 (task_init 에서 한 번) */
+static atomic_int g_warned_rt, g_warned_nice, g_logged_child[TASK_COUNT];
+
+static const char *const PERM_HINT = "root 로 실행하거나 'sudo setcap cap_sys_nice+ep piB_main'";
+
+void task_init(int enabled)
 {
+    CPU_ZERO(&g_cpus);
+    if (sched_getaffinity(0, sizeof g_cpus, &g_cpus) < 0)      /* main 스레드를 고정하기 "전"에 읽어야 함 */
+        for (int i = 0; i < CPU_SETSIZE; i++) CPU_SET(i, &g_cpus);
+    atomic_store(&g_task_on, enabled);
+    if (!enabled) {
+        log_msg("[작업] --no-rt: 코어 고정 · 우선순위 설정을 끔 (모든 작업 일반 스케줄링, 이름만 붙임)");
+        return;
+    }
+    log_msg("[작업] 코어 %d개 사용 가능 — 작업 표(config.h TASKS)대로 코어 · 우선순위 배치", CPU_COUNT(&g_cpus));
+
+    /* 권한 시험: 실제로 한 번 바꿔 보고 바로 되돌림 (낮추는 쪽은 권한 없이 됨)
+     * → 자식 프로세스(로그를 못 남김)의 결과까지 로그에 정확히 적을 수 있음 */
+    struct sched_param rt1 = {.sched_priority = 1}, zero = {.sched_priority = 0};
+    g_can_rt = sched_setscheduler(0, SCHED_FIFO, &rt1) == 0;
+    if (g_can_rt) sched_setscheduler(0, SCHED_OTHER, &zero);
+    id_t tid = (id_t)syscall(SYS_gettid);
+    errno = 0;
+    int old = getpriority(PRIO_PROCESS, tid);
+    if (errno) old = 0;
+    g_can_nice = setpriority(PRIO_PROCESS, tid, old - 1) == 0;
+    if (g_can_nice) setpriority(PRIO_PROCESS, tid, old);
+    if (!g_can_rt || !g_can_nice) {
+        log_msg("[작업][주의] 권한 없음 — %s%s%s 를 줄 수 없음. %s. 지금은 그 설정 없이 동작",
+                g_can_rt ? "" : "실시간 우선순위(FIFO)", !g_can_rt && !g_can_nice ? " · " : "",
+                g_can_nice ? "" : "음수 nice", PERM_HINT);
+        atomic_store(&g_warned_rt, 1);               /* 같은 경고를 스레드마다 반복하지 않음 */
+        atomic_store(&g_warned_nice, 1);
+    }
+}
+
+void task_apply_self(int task)
+{
+    if (task < 0 || task >= TASK_COUNT) return;
+    const TaskConf *t = &TASKS[task];
+    if (task != TASK_ORCH)                                  /* main 스레드 이름 = 프로세스 이름 (pgrep piB_main 용) → 그대로 */
+        pthread_setname_np(pthread_self(), t->name);
+    if (!atomic_load(&g_task_on)) return;
+
+    /* ① 코어 — 어디서 돌지 */
+    char where[48];
+    if (t->cpu < 0) {
+        snprintf(where, sizeof where, "코어 고정 안 함");
+    } else if (t->cpu >= CPU_SETSIZE || !CPU_ISSET(t->cpu, &g_cpus)) {
+        snprintf(where, sizeof where, "CPU%d 없음 — 고정 안 함", t->cpu);
+    } else {
+        cpu_set_t one;
+        CPU_ZERO(&one);
+        CPU_SET(t->cpu, &one);
+        int er = pthread_setaffinity_np(pthread_self(), sizeof one, &one);
+        if (er) snprintf(where, sizeof where, "CPU%d 고정 실패(%s)", t->cpu, strerror(er));
+        else snprintf(where, sizeof where, "CPU%d", t->cpu);
+    }
+
+    /* ② 우선순위 — 같은 코어 안에서 누가 먼저 */
+    char how[64];
+    if (t->rt > 0) {
+        struct sched_param sp = {.sched_priority = t->rt};
+        if (sched_setscheduler(0, SCHED_FIFO | SCHED_RESET_ON_FORK, &sp) == 0) {   /* pid 0 = 부른 스레드만 */
+            snprintf(how, sizeof how, "FIFO %d", t->rt);
+        } else {
+            int er = errno;
+            snprintf(how, sizeof how, "일반 (FIFO %d %s)", t->rt, er == EPERM ? "권한 없음" : "실패");
+            if (!atomic_exchange(&g_warned_rt, 1))
+                log_msg("[작업][주의] 실시간 우선순위를 줄 수 없음 (%s) — %s. 지금은 일반 스케줄링으로 동작",
+                        strerror(er), PERM_HINT);
+        }
+    } else {
+        if (setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), t->nice) == 0) {  /* 리눅스: 스레드 단위 nice */
+            snprintf(how, sizeof how, "일반, nice %d", t->nice);
+        } else {
+            int er = errno;
+            snprintf(how, sizeof how, "일반, nice 0 (nice %d %s)", t->nice,
+                     er == EPERM || er == EACCES ? "권한 없음" : "실패");
+            if (!atomic_exchange(&g_warned_nice, 1))
+                log_msg("[작업][주의] 음수 nice 를 줄 수 없음 (%s) — %s", strerror(er), PERM_HINT);
+        }
+    }
+    log_msg("[작업] %-12s → %s, %s", t->name, where, how);
+}
+
+typedef struct {
+    void *(*fn)(void *);
+    void *arg;
+    int task;
+} TaskStart;
+
+static void *task_trampoline(void *p)
+{
+    TaskStart s = *(TaskStart *)p;
+    free(p);
+    task_apply_self(s.task);                /* 실제 일을 시작하기 전에 자기 자신을 배치 */
+    return s.fn(s.arg);
+}
+
+int start_task(void *(*fn)(void *), void *arg, int task)
+{
+    TaskStart *s = malloc(sizeof *s);
+    if (!s) { log_msg("[오류] 스레드 생성 실패 (메모리)"); return 0; }
+    *s = (TaskStart){fn, arg, task};
     pthread_t th;
-    if (pthread_create(&th, NULL, fn, arg) == 0)
-        pthread_detach(th);
-    else
+    if (pthread_create(&th, NULL, task_trampoline, s) != 0) {
+        free(s);
         log_msg("[오류] 스레드 생성 실패");
+        return 0;
+    }
+    pthread_detach(th);
+    return 1;
+}
+
+void start_thread(void *(*fn)(void *), void *arg) { start_task(fn, arg, TASK_NONE); }
+
+/* 자식 프로세스 배치 — 값은 fork "전"에 부모가 계산 (자식에서는 로그 · malloc 금지: 다른 스레드가 쥔 잠금과 엉킴) */
+typedef struct {
+    int on, has_cpu, nice;
+    cpu_set_t cpus;
+} ChildSched;
+
+static ChildSched child_sched_prepare(int task)
+{
+    ChildSched c;
+    memset(&c, 0, sizeof c);
+    if (task < 0 || task >= TASK_COUNT || !atomic_load(&g_task_on)) return c;
+    const TaskConf *t = &TASKS[task];
+    c.on = 1;
+    c.nice = (t->nice < 0 && !g_can_nice) ? 0 : t->nice;   /* 권한이 없으면 음수 nice 는 시도하지 않음 */
+    if (t->cpu >= 0 && t->cpu < CPU_SETSIZE && CPU_ISSET(t->cpu, &g_cpus)) {
+        CPU_ZERO(&c.cpus);
+        CPU_SET(t->cpu, &c.cpus);
+        c.has_cpu = 1;
+    }
+    if (!atomic_exchange(&g_logged_child[task], 1)) {       /* aplay 는 위험 감지 때마다 뜨므로 처음 한 번만 */
+        char where[32], how[48];
+        if (c.has_cpu) snprintf(where, sizeof where, "CPU%d", t->cpu);
+        else snprintf(where, sizeof where, "CPU%d 없음 — 고정 안 함", t->cpu);
+        if (c.nice == t->nice) snprintf(how, sizeof how, "일반, nice %d", t->nice);
+        else snprintf(how, sizeof how, "일반, nice 0 (nice %d 권한 없음)", t->nice);
+        log_msg("[작업] %-12s → %s, %s (외부 프로그램)", t->name, where, how);
+    }
+    return c;
+}
+
+/* fork 직후 자식에서 — 시스템 콜만 (실패해도 exec 는 그대로 진행) */
+static void child_sched_apply(const ChildSched *c)
+{
+    if (!c->on) return;
+    struct sched_param sp = {.sched_priority = 0};
+    sched_setscheduler(0, SCHED_OTHER, &sp);       /* 부모가 실시간이어도 자식은 일반 (낮추는 건 권한 필요 없음) */
+    if (c->has_cpu) sched_setaffinity(0, sizeof c->cpus, &c->cpus);   /* 코어는 exec 뒤에도 유지됨 */
+    setpriority(PRIO_PROCESS, 0, c->nice);         /* 음수 nice 는 권한 필요 */
 }
 
 /* ---------------- 조건 변수 공통 도구 ---------------- */
@@ -259,6 +414,19 @@ void cond_init_mono(pthread_cond_t *c)
     pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
     pthread_cond_init(c, &a);
     pthread_condattr_destroy(&a);
+}
+
+/* 우선순위 상속(Priority Inheritance) mutex
+ * 일반 스레드(예: 로그 nice 10)가 잠금을 쥔 사이 실시간 스레드(예: 노크 FIFO 35)가 같은 잠금을 기다리면,
+ * 커널이 쥔 쪽을 잠시 기다리는 쪽 우선순위로 올려 빨리 놓게 함 → 우선순위 역전 방지
+ * (개선 ⑥ · ⑦ 로 잠금 구간 자체가 짧아 위험은 작지만, 남은 틈까지 막음) */
+void mutex_init_pi(pthread_mutex_t *m)
+{
+    pthread_mutexattr_t a;
+    pthread_mutexattr_init(&a);
+    pthread_mutexattr_setprotocol(&a, PTHREAD_PRIO_INHERIT);
+    pthread_mutex_init(m, &a);
+    pthread_mutexattr_destroy(&a);
 }
 
 /* 지금부터 timeout 초 뒤의 시각 (pthread_cond_timedwait 용) */
@@ -297,7 +465,7 @@ int ev_wait(Event *e, double timeout)
 /* ---------------- 이벤트 큐 ---------------- */
 void evq_init(EvQueue *q)
 {
-    pthread_mutex_init(&q->m, NULL);
+    mutex_init_pi(&q->m);                   /* 넣는 쪽: 노크 · 마이크 · ESP · UDP(실시간) + 키보드(일반) */
     cond_init_mono(&q->c);
     q->head = q->count = 0;
     q->efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
@@ -353,8 +521,11 @@ int evq_pop(EvQueue *q, EvMsg *out, double timeout)
 
 /* ---------------- 외부 프로그램 실행 ---------------- */
 /* 성공 시 pid, 실패 시 -1 (errno 설정). out/err 가 -1 이면 /dev/null */
-pid_t spawn(char *const argv[], int out_fd, int err_fd, int new_session)
+/* task 가 TASK_NONE 이 아니면 작업 표대로 자식의 코어 · nice 를 정함
+ * (정하지 않으면 자식은 fork 를 부른 스레드의 코어를 물려받음 — 예: orchestrator 가 띄운 aplay 는 CPU 1) */
+pid_t spawn_task(char *const argv[], int out_fd, int err_fd, int new_session, int task)
 {
+    ChildSched cs = child_sched_prepare(task);   /* 계산 · 로그는 fork 전에 부모에서 */
     int ep[2];
     if (pipe2(ep, O_CLOEXEC) < 0) return -1;
     pid_t pid = fork();
@@ -363,6 +534,7 @@ pid_t spawn(char *const argv[], int out_fd, int err_fd, int new_session)
         if (new_session) setsid();          /* Ctrl+C가 arecord까지 죽이지 않게 */
         signal(SIGINT, SIG_DFL);
         signal(SIGPIPE, SIG_DFL);
+        child_sched_apply(&cs);             /* exec 전에 자식 자신을 배치 (코어 · nice 는 exec 뒤에도 유지) */
         int dn = open("/dev/null", O_RDWR);
         dup2(dn, 0);
         dup2(out_fd >= 0 ? out_fd : dn, 1);
@@ -383,6 +555,11 @@ pid_t spawn(char *const argv[], int out_fd, int err_fd, int new_session)
         return -1;
     }
     return pid;
+}
+
+pid_t spawn(char *const argv[], int out_fd, int err_fd, int new_session)
+{
+    return spawn_task(argv, out_fd, err_fd, new_session, TASK_NONE);
 }
 
 /* 실행 후 표준출력을 buf 로 받음 (timeout 초 넘으면 강제 종료). 종료코드 또는 -1 */

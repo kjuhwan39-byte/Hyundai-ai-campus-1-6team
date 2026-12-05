@@ -100,7 +100,7 @@ int lcd_open(Lcd *l, char *err, size_t errn)
 {
     int *fds[6] = {&l->rs, &l->e, &l->d[0], &l->d[1], &l->d[2], &l->d[3]};
     int pins[6] = {PIN_LCD_RS, PIN_LCD_E, PIN_LCD_D4, PIN_LCD_D5, PIN_LCD_D6, PIN_LCD_D7};
-    pthread_mutex_init(&l->m, NULL);
+    mutex_init_pi(&l->m);       /* orchestrator(FIFO 30) ↔ LCD 스레드(일반) */
     cond_init_mono(&l->c);
     l->ok = 0;
     l->dirty = l->busy = 0;
@@ -118,7 +118,7 @@ int lcd_open(Lcd *l, char *err, size_t errn)
     lcd_send(l, 0x01, 0);       /* 화면 지우기 (처음 한 번만 — 시작할 때라 여기서 직접) */
     usleep(3000);
     l->ok = 1;
-    start_thread(lcd_worker, l);   /* 이후 GPIO 핀은 LCD 스레드만 만짐 */
+    start_task(lcd_worker, l, TASK_LCD);   /* 이후 GPIO 핀은 LCD 스레드만 만짐 */
     return 1;
 }
 

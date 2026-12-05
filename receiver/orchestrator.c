@@ -521,7 +521,7 @@ void orch_run(void)
 {
     A.owner = pthread_self();               /* 이 스레드만 상태를 바꿀 수 있음 */
     receiver_start(A.a.port, on_danger_signal);
-    start_thread(keyboard_loop, NULL);
+    start_task(keyboard_loop, NULL, TASK_KEYBOARD);
     report_ready(&A.lcd);
     while (A.running && !g_sigint) {
         /* 평상시엔 이벤트가 올 때까지 무한 대기, 비상 중엔 다음 LCD 재출력 시각(timerfd)까지 */
