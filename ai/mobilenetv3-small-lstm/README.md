@@ -91,6 +91,7 @@ mobilenetv3-small-lstm/
 │           ├── head.onnx                         LSTM, 1.5 MB
 │           └── config.json                       학습 조건 (프레임 수, 이미지 크기, 정규화 값 등)
 ├── export_for_pi.py                      (Colab) 학습한 .pt → ONNX 변환
+├── docs/                                 백본 설명 (MobileNetV3-small.md, 그림)
 ├── train/                                학습 노트북과 실험 정리
 │   ├── README.md
 │   ├── violence_segment_window_mil_v2.ipynb
@@ -173,6 +174,8 @@ python3 mnv3_lstm_pi.py --thresh 0.31 --consec 3 --video test.mp4   # 카메라 
 ---
 
 ## 4. 모델
+
+> 백본(MobileNetV3-Small)의 구조, 핵심 기술, 장단점, 추론 속도는 **[docs/MobileNetV3-small.md](docs/MobileNetV3-small.md)**에 그림과 함께 정리했습니다.
 
 모델은 두 부분으로 나뉘고, 파이에서는 각각 ONNX 파일 하나로 실행합니다.
 
