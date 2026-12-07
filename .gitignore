@@ -1,0 +1,3 @@
+*.o
+receiver/piB_main
+sender/sender

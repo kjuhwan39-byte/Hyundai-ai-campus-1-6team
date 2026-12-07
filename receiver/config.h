@@ -27,8 +27,7 @@
 /* ESP32 응답 문장 (대소문자 무시, 줄 안에 포함되면 인정) — elevator.ino 의 출력 문장과 맞출 것 */
 #define ESP_ACK_EMERGENCY     "emergency triggered"   /* w 처리됨 */
 #define ESP_ACK_EMERGENCY_DUP "already emergency"     /* w 중복 (이미 비상) — 비상 상태라는 뜻이므로 성공으로 봄 */
-#define ESP_ACK_RELEASE       "released"              /* e 처리됨 — ※ 펌웨어 releaseEmergency() 출력 문장 확인 필요.
-                                                         "release" 로 하면 "# EMERGENCY locked (e to release)" 에도 맞아 버림 */
+#define ESP_ACK_RELEASE       "emergency released"              
 
 /* ---------------- orchestrator (확인 단계) ---------------- */
 #define CONFIRM_WINDOW 3.0          /* 안내 음성이 끝난 뒤 추가로 기다리는 시간(초) */

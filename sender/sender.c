@@ -10,11 +10,11 @@
  *   1  → "1" 전송 후 자동으로 "0" 복귀
  *   q  → 종료
  *
- * 빌드: gcc -O2 -Wall -o state_sender state_sender.c -lpthread
+ * 빌드: gcc -O2 -Wall -o sender sender.c -lpthread
  * 사용법:
- *   ./state_sender 192.168.0.22            # 0.1초마다 전송 (기본 포트 5005)
- *   ./state_sender 192.168.0.22 -p 1.0     # 1을 1초 동안 보냄
- *   ./state_sender 192.168.0.22 --port 5005 -i 0.1
+ *   ./sender 192.168.0.22            # 0.1초마다 전송 (기본 포트 5005)
+ *   ./sender 192.168.0.22 -p 1.0     # 1을 1초 동안 보냄
+ *   ./sender 192.168.0.22 --port 5005 -i 0.1
  */
 #define _GNU_SOURCE
 #include <ctype.h>

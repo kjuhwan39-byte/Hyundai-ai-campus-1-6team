@@ -8,4 +8,3 @@
 7	로그 비동기 처리	Producer-Consumer	출력 지연 감소
 8	작업별 우선순위 설정	Linux Scheduling	중요 작업 우선 실행
 9	CPU 코어 분리	CPU Affinity	작업 간 간섭 감소
-10	필요 시 프로세스 분리	Multiprocessing, IPC	GIL 및 자원 간섭 완화

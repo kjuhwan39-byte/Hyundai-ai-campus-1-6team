@@ -120,7 +120,9 @@ static void esp_reconnect(Esp *e)
 /* ESP32 출력에서 층 번호 찾기: 정규식 floor\D{0,10}([1-5]) 와 같음 (대소문자 무시) */
 static int parse_floor(const char *s)
 {
+    if (s[0] == '#') return 0;                                 /* '#' 줄은 안내 · 거부 메시지 */
     for (const char *p = strcasestr(s, "floor"); p; p = strcasestr(p + 1, "floor")) {
+        if (p > s && isalpha((unsigned char)p[-1])) continue;  /* "onFloor" 처럼 단어 중간이면 건너뜀 */
         const char *q = p + 5;
         int k = 0;
         while (*q && !isdigit((unsigned char)*q) && k < 10) { q++; k++; }
