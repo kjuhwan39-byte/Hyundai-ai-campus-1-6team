@@ -8,7 +8,7 @@
  *   orchestrator.c   상태 머신 (의심 → 확인 → 신고)
  *   voice.c          스피커 · 확인 요청 안내
  *   reporter.c       LCD · "N층 DANGER" 표시
- *   serial_bridge.c  ESP32 명령 ↔ 층 상태(STATE)
+ *   serial_bridge.c  ESP32 명령 ↔ 현재 층 · 응답 확인 (펌웨어: firmware/elevator.ino)
  *   ---
  *   common.c / gpio.c  공통 도구, GPIO
  *   tools.c          --calibrate, --test 모드

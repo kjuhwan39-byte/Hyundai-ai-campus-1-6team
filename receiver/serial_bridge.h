@@ -1,7 +1,7 @@
 /*
  * serial_bridge.h — ESP32(헥사보드) USB 시리얼 브리지
- *   piB → ESP32 : 명령 (1~5, u, d, s, r, l, f, c, w, e)
- *   ESP32 → piB : 출력에서 현재 층(STATE)과 비상/해제 응답(ACK)을 읽음
+ *   piB → ESP32 : 명령 (1~5, u, d, s, r, l, f, c, m<속도>, w, e) — 펌웨어는 firmware/elevator.ino
+ *   ESP32 → piB : 출력에서 현재 층과 비상/해제 응답(ACK)을 읽음
  *   - 시작할 때 ESP32가 없어도 멈추지 않고, 꽂히는 순간 자동 연결
  *   - USB가 순간적으로 끊겼다 다시 잡혀도 자동 재연결 (재연결되면 콜백으로 알림)
  *

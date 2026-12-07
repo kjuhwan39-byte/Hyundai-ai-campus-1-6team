@@ -1,5 +1,5 @@
 /*
- * reporter.h — LCD 표시 (관리실 알림: "N층 상황 발생")
+ * reporter.h — LCD 표시 (관리실 알림: "!! EMERGENCY !!" / "3F DANGER!")
  *   HD44780 16x2, 4비트 모드. 초기화 실패 시 터미널에 대신 표시
  *
  *   비동기 처리:

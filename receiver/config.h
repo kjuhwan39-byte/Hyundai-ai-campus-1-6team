@@ -24,10 +24,11 @@
 #define ESP_RECONNECT_WAIT 5.0      /* w/e 를 보낼 때 USB가 끊겨 있으면 재연결을 기다리는 최대 시간(초) */
 #define ESP_WRITE_TIMEOUT 0.5       /* 한 줄 쓰기 제한 시간(초) */
 #define ESP_QUEUE_CAP 16            /* 명령 큐 크기 */
-/* ESP32 응답 문장 (대소문자 무시, 줄 안에 포함되면 인정) — elevator.ino 의 출력 문장과 맞출 것 */
-#define ESP_ACK_EMERGENCY     "emergency triggered"   /* w 처리됨 */
-#define ESP_ACK_EMERGENCY_DUP "already emergency"     /* w 중복 (이미 비상) — 비상 상태라는 뜻이므로 성공으로 봄 */
-#define ESP_ACK_RELEASE       "emergency released"              
+/* ESP32 응답 문장 (대소문자 무시, 줄 안에 포함되면 인정) — firmware/elevator.ino 의 출력 문장과 맞출 것 */
+#define ESP_ACK_EMERGENCY     "emergency triggered"   /* w 처리됨 — triggerEmergency() 출력 "EMERGENCY triggered" */
+#define ESP_ACK_EMERGENCY_DUP "already emergency"     /* w 중복 ("# already emergency", 이미 비상) — 비상 상태라는 뜻이므로 성공으로 봄 */
+#define ESP_ACK_RELEASE       "emergency released"    /* e 처리됨 — releaseEmergency() 성공 시에만 출력.
+                                                         "release" 로 줄이면 "# EMERGENCY locked (e to release)" 에도 맞아 버림 */
 
 /* ---------------- orchestrator (확인 단계) ---------------- */
 #define CONFIRM_WINDOW 3.0          /* 안내 음성이 끝난 뒤 추가로 기다리는 시간(초) */

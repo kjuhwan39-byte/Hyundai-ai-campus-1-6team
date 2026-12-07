@@ -117,7 +117,9 @@ static void esp_reconnect(Esp *e)
 
 /* ======================= 읽기 (ESP32 → piB) ======================= */
 
-/* ESP32 출력에서 층 번호 찾기: 정규식 floor\D{0,10}([1-5]) 와 같음 (대소문자 무시) */
+/* ESP32 출력에서 층 번호 찾기: 정규식 \bfloor\D{0,10}([1-5]) 와 같음 (대소문자 무시)
+ *   읽는 줄 (firmware/elevator.ino): "floor -> 3", "floor = 3", "EMERGENCY at floor 3", "emergency stop at next floor 3" 등
+ *   제외: '#' 으로 시작하는 줄(안내 · 거부 메시지), 단어 중간의 floor ('c' 응답 "onFloor=1") */
 static int parse_floor(const char *s)
 {
     if (s[0] == '#') return 0;                                 /* '#' 줄은 안내 · 거부 메시지 */
