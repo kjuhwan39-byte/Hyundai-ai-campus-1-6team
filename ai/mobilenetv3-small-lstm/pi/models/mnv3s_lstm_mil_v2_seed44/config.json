@@ -1,0 +1,21 @@
+{
+  "source": "/content/drive/MyDrive/elevator_safety/results/mobilenet_v3_small_full_weapon_lr3e-05_mil_383452fc/lstm_seed44.pt",
+  "seed": 44,
+  "num_frames": 16,
+  "window_sec": 1.0,
+  "img_size": 224,
+  "stream_stride": 4,
+  "threshold": 0.5,
+  "mean": [
+    0.485,
+    0.456,
+    0.406
+  ],
+  "std": [
+    0.229,
+    0.224,
+    0.225
+  ],
+  "feat_dim": 576,
+  "hidden": 128
+}
