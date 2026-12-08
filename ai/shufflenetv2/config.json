@@ -1,0 +1,14 @@
+{
+  "size": 224,
+  "T": 12,
+  "sample_fps": 10.0,
+  "threshold": 0.23655405640602112,
+  "resize": "letterbox",
+  "pad_value": 114,
+  "pooling": "last",
+  "eval_stride": 6,
+  "aggregate": "mean",
+  "input": "RGB float32 0~255, NHWC [1,S,S,3], normalization inside model",
+  "source_checkpoint": "runs\\mydata_ft_stage2\\best.pt",
+  "epoch": 20
+}
