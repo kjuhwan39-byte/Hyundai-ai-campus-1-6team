@@ -32,17 +32,24 @@
 #include "serial_bridge.h"
 #include "voice.h"
 
+#include <arpa/inet.h>
+#include <errno.h>
 #include <math.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include <sys/epoll.h>
+#include <sys/socket.h>
 #include <sys/timerfd.h>
 
-static const char *STATE_NAME[] = {"IDLE", "ALERT", "EMERGENCY"};
+static const char *STATE_NAME[] = {"IDLE", "ALERT", "EMERGENCY", "MANAGER"};
 enum { CONF_NONE, CONF_VOICE, CONF_KNOCK };
+enum { MW_NONE, MW_VOICE, MW_KNOCK, MW_APPROVE, MW_AUTO, MW_DISMISS };   /* 관리자 단계가 끝난 이유 */
 
 /* 다른 스레드가 큐에 넣는 이벤트 종류 */
 enum {
@@ -55,6 +62,9 @@ enum {
     EV_ESP_RECONNECT, /* ESP32 USB 재연결 (ESP32가 재부팅돼 비상 상태를 잊었을 수 있음) */
     EV_KNOCK,       /* 노크 인정 — arg 에 최근 노크 수 (진동 스레드가 넣음, 확인 단계에서만) */
     EV_LOUD,        /* 큰 소리가 LOUD_HOLD 이상 이어짐 — arg 에 "dB,기준" (마이크 스레드가 넣음, 확인 단계에서만) */
+    EV_ADMIN,       /* 관리자 웹 화면의 버튼 — arg 에 STOP_APPROVE / DISMISS / RESET (관리자 연결 스레드가 넣음) */
+    EV_LINK,        /* piA 신호 / ESP32 USB 연결이 바뀜 — arg 에 "pia" / "esp" (웹 화면에 알리기만 함) */
+    EV_ESP_STOPPED, /* ESP32가 비상 층에 서고 문을 열었다고 알림 */
     EV_QUIT,        /* 종료 (키보드 q) */
 };
 
@@ -62,11 +72,12 @@ enum {
 enum { SRC_QUEUE = 1, SRC_VOICE = 2, SRC_TIMER = 4 };
 
 /* 허용되는 상태 전이 (상태도의 화살표와 같음). 이 표에 없는 전이는 fsm_set() 이 거부 */
-static const int FSM_ALLOWED[3][3] = {
-    /*  다음 →          IDLE  ALERT  EMERGENCY */
-    /* IDLE      */    {0,    1,     0},
-    /* ALERT     */    {1,    0,     1},
-    /* EMERGENCY */    {1,    0,     0},
+static const int FSM_ALLOWED[4][4] = {
+    /*  다음 →          IDLE  ALERT  EMERGENCY  MANAGER */
+    /* IDLE      */    {0,    1,     0,         0},
+    /* ALERT     */    {1,    0,     1,         1},
+    /* EMERGENCY */    {1,    0,     0,         0},
+    /* MANAGER   */    {1,    0,     1,         0},
 };
 
 static struct {
@@ -87,7 +98,53 @@ static struct {
     int release_pending;        /* e 를 보내고 ESP32 확인을 기다리는 중 (아직 EMERGENCY) */
     int epfd;                   /* epoll — 이벤트 큐(eventfd) + 안내 음성 종료(pidfd) + 마감 시각(timerfd) */
     int tfd;                    /* timerfd (CLOCK_MONOTONIC, 절대 시각으로 설정) */
+    int admin_fd;               /* 관리자 웹 화면과 주고받는 UDP (127.0.0.1) — 받기는 관리자 스레드, 보내기는 orchestrator */
+    int stopped;                /* 이번 비상에서 ESP32가 정지 완료(문 열림)를 알렸는지 */
+    double cooldown_until;      /* 관리자가 오탐으로 해제한 뒤 이 시각까지 새 위험 신호 무시 */
+    double next_pub;            /* 다음 상태 전송(1초 간격 생존 신호) 시각 */
 } A;
+
+/* ---------------- 관리자 웹 화면으로 상태 · 기록 보내기 ---------------- */
+/* 웹이 꺼져 있어도 UDP 라서 아무 일도 안 일어남. 모두 orchestrator 스레드에서만 부름 */
+static void web_send(const char *msg)
+{
+    if (A.admin_fd < 0) return;
+    struct sockaddr_in to;
+    memset(&to, 0, sizeof to);
+    to.sin_family = AF_INET;
+    to.sin_port = htons(ADMIN_WEB_PORT);
+    to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (sendto(A.admin_fd, msg, strlen(msg), MSG_DONTWAIT, (struct sockaddr *)&to, sizeof to) < 0) {}
+}
+
+static void web_log(const char *fmt, ...)
+{
+    char text[160], esc[400], out[480];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(text, sizeof text, fmt, ap);
+    va_end(ap);
+    size_t j = 0;
+    for (const char *p = text; *p && j + 2 < sizeof esc; p++) {      /* JSON 문자열 이스케이프 */
+        if (*p == '"' || *p == '\\') esc[j++] = '\\';
+        if ((unsigned char)*p >= 0x20) esc[j++] = *p;
+    }
+    esc[j] = '\0';
+    snprintf(out, sizeof out, "{\"t\":\"log\",\"text\":\"%s\"}", esc);
+    web_send(out);
+}
+
+static void publish(void)
+{
+    char out[320];
+    snprintf(out, sizeof out,
+             "{\"t\":\"state\",\"state\":\"%s\",\"floor\":%d,\"pia\":%d,\"esp\":%d,"
+             "\"acked\":%d,\"stopped\":%d,\"release_pending\":%d,\"danger_sec\":%.1f}",
+             STATE_NAME[A.state], esp_floor(&A.esp), receiver_link_ok(), esp_connected(&A.esp) || A.a.no_esp,
+             A.w_acked, A.stopped, A.release_pending, receiver_danger_for());
+    web_send(out);
+    A.next_pub = mono() + 1.0;
+}
 
 /* ---------------- 상태 변경 (유일한 창구) ---------------- */
 static int fsm_set(int to, const char *why)
@@ -102,7 +159,10 @@ static int fsm_set(int to, const char *why)
         return 0;
     }
     A.state = to;
+    if (to == IDLE) A.stopped = 0;
     log_msg("[상태] %s → %s (%s)", STATE_NAME[from], STATE_NAME[to], why);
+    web_log("%s → %s: %s", STATE_NAME[from], STATE_NAME[to], why);
+    publish();
     return 1;
 }
 
@@ -129,8 +189,54 @@ static void on_mic_loud(double db, double thr)
 /* serial_bridge 가 w / e 결과, 재연결을 알려 주는 콜백 (ESP32 쓰기 · 읽기 스레드에서 실행됨) */
 static void on_esp_note(EspNote what, const char *cmd)
 {
-    int type = what == ESP_NOTE_ACK_OK ? EV_ESP_OK : what == ESP_NOTE_ACK_FAIL ? EV_ESP_FAIL : EV_ESP_RECONNECT;
-    evq_push(&A.events, type, "ESP32", cmd);
+    switch (what) {
+    case ESP_NOTE_ACK_OK:       evq_push(&A.events, EV_ESP_OK, "ESP32", cmd); break;
+    case ESP_NOTE_ACK_FAIL:     evq_push(&A.events, EV_ESP_FAIL, "ESP32", cmd); break;
+    case ESP_NOTE_RECONNECTED:  evq_push(&A.events, EV_ESP_RECONNECT, "ESP32", cmd); break;
+    case ESP_NOTE_LINK_CHANGED: evq_push(&A.events, EV_LINK, "ESP32", "esp"); break;
+    case ESP_NOTE_STOPPED:      evq_push(&A.events, EV_ESP_STOPPED, "ESP32", NULL); break;
+    }
+}
+
+/* receiver 가 piA 신호 처음 수신 / 끊김 / 복구를 알려 줌 (UDP 수신 스레드에서 실행됨) */
+static void on_pia_link(int ok) { (void)ok; evq_push(&A.events, EV_LINK, "piA", "pia"); }
+
+/* 관리자 웹 화면 → piB 명령을 받는 스레드: 127.0.0.1:ADMIN_CMD_PORT 로 온 한 줄을 이벤트로 넣기만 함 */
+static void *admin_loop(void *arg)
+{
+    (void)arg;
+    while (!stopping()) {
+        struct pollfd pf = {A.admin_fd, POLLIN, 0};
+        if (poll(&pf, 1, 1000) <= 0) continue;
+        char buf[64];
+        ssize_t n = recv(A.admin_fd, buf, sizeof buf - 1, 0);
+        if (n <= 0) continue;
+        buf[n] = '\0';
+        char *cmd = strip(buf);
+        if (strcmp(cmd, "STOP_APPROVE") == 0 || strcmp(cmd, "DISMISS") == 0 || strcmp(cmd, "RESET") == 0)
+            evq_push(&A.events, EV_ADMIN, "웹", cmd);
+        else
+            log_msg("[웹] 알 수 없는 명령 무시: %.20s", cmd);
+    }
+    return NULL;
+}
+
+/* 관리자 웹 연결 준비: 보내기 겸 받기 소켓 하나 (바깥에서 못 들어오게 127.0.0.1 에만 열기) */
+static void admin_open(void)
+{
+    A.admin_fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET;
+    a.sin_port = htons(ADMIN_CMD_PORT);
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int one = 1;
+    if (A.admin_fd >= 0) setsockopt(A.admin_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    if (A.admin_fd < 0 || bind(A.admin_fd, (struct sockaddr *)&a, sizeof a) < 0) {
+        log_msg("[웹] 관리자 화면 연결 포트 %d 열기 실패: %s — 웹 화면 없이 동작", ADMIN_CMD_PORT, strerror(errno));
+        if (A.admin_fd >= 0) close(A.admin_fd);
+        A.admin_fd = -1;
+    }
 }
 
 /* piB 터미널 입력 (키보드 스레드) — 상태 · ESP32 · LCD 를 직접 건드리지 않음 */
@@ -180,6 +286,8 @@ static void handle_event(const EvMsg *ev)
     case EV_DANGER:
         if (A.state != IDLE)
             log_msg("이미 %s 상태 — 새 감지 무시 (%s)", STATE_NAME[A.state], ev->src);
+        else if (mono() < A.cooldown_until)
+            log_msg("관리자가 오탐으로 해제한 직후 — 새 감지 무시 (%.0f초 남음, %s)", A.cooldown_until - mono(), ev->src);
         else
             handle_danger(ev->src);
         break;
@@ -200,7 +308,7 @@ static void handle_event(const EvMsg *ev)
             esp_send_noack(&A.esp, "e");
             log_msg("평상시 상태 — ESP32에 해제 명령(e)만 전달");
         } else {
-            log_msg("확인 중(ALERT)이라 해제할 비상이 없음 — 무시");
+            log_msg("%s 상태라 해제할 비상이 없음 — 무시", STATE_NAME[A.state]);
         }
         break;
 
@@ -230,6 +338,7 @@ static void handle_event(const EvMsg *ev)
             if (A.state == EMERGENCY) {
                 A.w_acked = 1;
                 log_msg("ESP32 비상 동작 확인");
+                web_log("헥사보드가 정지 명령을 받음");
             }
         } else if (strcmp(ev->arg, "e") == 0) {
             if (A.state == EMERGENCY && A.release_pending) {
@@ -253,6 +362,7 @@ static void handle_event(const EvMsg *ev)
             log_msg("[주의] ESP32가 해제를 확인하지 않음 — piB는 비상 유지. "
                     "엘리베이터가 비상 층에 도착해 문이 열린 뒤 다시 e (확인 없이 해제: E)");
         }
+        web_log("헥사보드 '%s' 명령 응답 없음", ev->arg);
         if (!A.w_acked && !A.release_pending)     /* 비상은 ESP32가 확인할 때까지 계속 다시 요청 */
             request_emergency("[주의] ESP32 비상 응답 없음 — 'w' 다시 요청 (응답이 올 때까지 반복)");
         break;
@@ -265,6 +375,31 @@ static void handle_event(const EvMsg *ev)
         }
         break;
 
+    case EV_ADMIN:
+        if (strcmp(ev->arg, "RESET") == 0) {         /* 웹 "경보 끄고 운행 재개" = 키보드 e */
+            web_log("관리자 해제 요청 (경보 끄고 운행 재개)");
+            EvMsg rel = {.type = EV_RELEASE, .src = "웹"};
+            handle_event(&rel);
+        } else {
+            log_msg("[웹] %s 는 관리자 단계(MANAGER)에서만 의미가 있음 — 현재 %s, 무시", ev->arg, STATE_NAME[A.state]);
+            web_log("%s 무시: 지금은 %s 상태", ev->arg, STATE_NAME[A.state]);
+        }
+        break;
+
+    case EV_LINK:
+        if (strcmp(ev->arg, "pia") == 0)
+            web_log(receiver_link_ok() ? "카메라(piA) 신호 연결됨" : "카메라(piA) 신호 끊김");
+        else
+            web_log(esp_connected(&A.esp) ? "헥사보드 USB 연결됨" : "헥사보드 USB 연결 끊김");
+        break;
+
+    case EV_ESP_STOPPED:
+        if (A.state == EMERGENCY) {
+            A.stopped = 1;
+            web_log("엘리베이터가 비상 층에 정지, 문 열림");
+        }
+        break;
+
     case EV_KNOCK:                           /* 확인 단계가 끝난 뒤 늦게 도착한 센서 이벤트 — 무시 */
     case EV_LOUD:
         break;
@@ -273,6 +408,7 @@ static void handle_event(const EvMsg *ev)
         A.running = 0;
         break;
     }
+    publish();                               /* 무슨 일이든 처리했으면 웹 화면에 현재 상태 알림 */
 }
 
 /* ---------------- epoll 대기 + timerfd ---------------- */
@@ -372,13 +508,14 @@ static int confirm(Proc *proc)
         }
         /* 3) 남은 시간 표시 · 확인 시간 끝 · 다음 마감 시각 계산 */
         char l2[32];
-        double deadline = -1;                                       /* -1 = 시간으로 할 일 없음 */
+        publish();                                                  /* 웹 화면 생존 신호 (1초 안에 다시 깨어남) */
+        double deadline = now + 1.0;
         if (voice_end >= 0) {
             double left = CONFIRM_WINDOW - (now - voice_end);
             if (left <= 0) break;
             int shown = (int)ceil(left);
             snprintf(l2, sizeof l2, "Shout/Knock2 %2ds", shown);
-            deadline = voice_end + CONFIRM_WINDOW - (shown - 1);    /* 표시 숫자가 바뀌는 시각 (마지막 = 확인 끝) */
+            deadline = fmin(deadline, voice_end + CONFIRM_WINDOW - (shown - 1));   /* 표시 숫자가 바뀌는 시각 (마지막 = 확인 끝) */
             if (!tail_done) deadline = fmin(deadline, voice_end + VOICE_TAIL);
         } else {
             snprintf(l2, sizeof l2, "Shout/Knock x2");
@@ -423,7 +560,91 @@ static int confirm(Proc *proc)
     return result;
 }
 
-/* IDLE 에서 위험 의심 이벤트를 받았을 때: ALERT → (확인) → EMERGENCY 또는 IDLE */
+/* 비상 확정: ESP32 비상 명령을 가장 먼저 요청하고 LCD 표시 (ALERT / MANAGER 에서 부름) */
+static void go_emergency(const char *why)
+{
+    fsm_set(EMERGENCY, why);
+    A.w_acked = 0;
+    A.stopped = 0;
+    A.release_pending = 0;
+    request_emergency(NULL);
+    log_msg("위험 확정 (%s) → 'w' 전송 요청", why);
+    web_log("비상정지 요청: %s", why);
+    report_emergency(&A.lcd, esp_floor(&A.esp));
+    A.emerg_t0 = mono();
+    A.next_redraw = A.emerg_t0;                  /* 바로 한 번 층 조회 + 다시 그리기 */
+    log_msg("해제하려면 e 입력 (또는 웹 화면)");
+}
+
+/* 관리자 단계: 확인 신호(비명 · 노크)는 없었지만 piA 위험 신호가 끝나지 않을 때.
+ * 엘리베이터는 멈추지 않고 웹 화면에 정지 승인 / 오탐 해제를 띄워 관리실 판단을 기다림.
+ *   - 큰 소리 · 노크 2번 / 웹 "정지 승인" / 위험 신호("1")가 합계 MANAGER_STOP_SEC 이어지면 → 비상 정지
+ *   - 웹 "오탐 해제" → 평상시 (MANAGER_COOLDOWN 동안 새 신호 무시)
+ *   - piA 가 "0" 으로 돌아가도 자동으로 평상시가 되지 않음 (폭력이 멈춰도 다친 사람이 있을 수 있음 →
+ *     나가는 길은 관리자의 판단뿐). 신호가 없는 동안은 자동 정지 시간도 흐르지 않음 */
+static int manager_wait(void)
+{
+    double base;
+    if (!mic_baseline(&A.mic, &base)) base = -60;
+    double thr = A.a.has_mic_db ? A.a.mic_db : fmax(-35.0, base + 20);
+    knock_reset(A.knock);
+    mic_watch_loud(&A.mic, thr, (int)ceil(LOUD_HOLD / MIC_BLOCK_SEC - 1e-9), on_mic_loud);
+    knock_set_listener(A.knock, on_knock);
+
+    int result = MW_NONE;
+    double danger_acc = 0, last = mono();                   /* 위험 신호("1")가 이어진 시간의 합 */
+    while (A.running && !g_sigint) {
+        double now = mono();
+        if (receiver_danger_for() > 0) danger_acc += now - last;
+        last = now;
+        publish();
+        if (danger_acc >= MANAGER_STOP_SEC) { result = MW_AUTO; break; }
+        wait_until(now + 0.5);
+        EvMsg ev;
+        while (result == MW_NONE && evq_pop(&A.events, &ev, 0)) {
+            if (ev.type == EV_LOUD) {
+                result = MW_VOICE;
+            } else if (ev.type == EV_KNOCK) {
+                if (atoi(ev.arg) >= KNOCKS_NEEDED) result = MW_KNOCK;
+            } else if (ev.type == EV_ADMIN && strcmp(ev.arg, "STOP_APPROVE") == 0) {
+                result = MW_APPROVE;
+            } else if (ev.type == EV_ADMIN && strcmp(ev.arg, "DISMISS") == 0) {
+                result = MW_DISMISS;
+            } else {
+                handle_event(&ev);
+            }
+        }
+        if (result != MW_NONE) break;
+    }
+    mic_unwatch_loud(&A.mic);
+    knock_set_listener(A.knock, NULL);
+    return result;
+}
+
+static void run_manager(void)
+{
+    fsm_set(MANAGER, "확인 신호 없음 · 위험 신호는 계속됨 → 관리자 판단 대기");
+    lcd_show(&A.lcd, "Check required", "Admin deciding");
+    mic_track_baseline(&A.mic, 0);
+    int r = manager_wait();
+    mic_track_baseline(&A.mic, 1);
+    if (g_sigint || !A.running) return;
+    switch (r) {
+    case MW_VOICE:   go_emergency("관리자 단계 중 소리 확인"); break;
+    case MW_KNOCK:   go_emergency("관리자 단계 중 노크 확인"); break;
+    case MW_APPROVE: go_emergency("관리자 정지 승인"); break;
+    case MW_AUTO:    go_emergency("위험 신호가 계속돼 자동 정지"); break;
+    case MW_DISMISS:
+        A.cooldown_until = mono() + MANAGER_COOLDOWN;
+        fsm_set(IDLE, "관리자 오탐 해제");
+        report_ready(&A.lcd);
+        break;
+    default:
+        break;
+    }
+}
+
+/* IDLE 에서 위험 의심 이벤트를 받았을 때: ALERT → (확인) → EMERGENCY / MANAGER / IDLE */
 static void handle_danger(const char *src)
 {
     /* 1) 위험 의심 → 안내 음성 재생 시작 (기다리지 않음) + 동시에 감지 시작 */
@@ -437,6 +658,11 @@ static void handle_danger(const char *src)
     mic_track_baseline(&A.mic, 1);
     if (g_sigint || !A.running) return;         /* 종료 요청 — 종료 처리는 orch_run 에서 */
     if (how == CONF_NONE) {
+        if (receiver_link_ok() && receiver_danger_for() >= PERSIST_SEC) {
+            log_msg("음성 후 %.0f초 동안 확인 없음, 위험 신호는 %.0f초째 계속 → 관리자 단계", CONFIRM_WINDOW, receiver_danger_for());
+            run_manager();
+            return;
+        }
         fsm_set(IDLE, "음성 후 확인 없음");
         log_msg("음성 후 %.0f초 동안 확인 없음 → 평상시 복귀", CONFIRM_WINDOW);
         report_ready(&A.lcd);
@@ -447,16 +673,8 @@ static void handle_danger(const char *src)
      *    'w' 는 한 번만 요청 — 전송 · 응답 확인 · 재전송은 serial_bridge 쓰기 스레드가 처리하고
      *    결과는 EV_ESP_OK / EV_ESP_FAIL 로 돌아옴 (그동안 이 스레드는 기다리지 않음) */
     double t_conf = mono();
-    fsm_set(EMERGENCY, how == CONF_VOICE ? "소리 확인" : "노크 확인");
-    A.w_acked = 0;
-    A.release_pending = 0;
-    request_emergency(NULL);
-    log_msg("위험 확정 (%s) → 'w' 전송 요청", how == CONF_VOICE ? "소리" : "노크");
+    go_emergency(how == CONF_VOICE ? "소리 확인" : "노크 확인");
     log_msg("[타이밍] 신호 → w 요청 총 %.2f초", t_conf - t_sig);
-    report_emergency(&A.lcd, esp_floor(&A.esp));
-    A.emerg_t0 = mono();
-    A.next_redraw = A.emerg_t0;                  /* 바로 한 번 층 조회 + 다시 그리기 */
-    log_msg("해제하려면 e 입력");
 }
 
 /* 비상 중 1초마다 LCD를 다시 그림 (모터 정지·문 열림 잡음으로 글자가 깨져도 1초 안에 복구)
@@ -489,6 +707,7 @@ static void shutdown_all(int in_emergency)
 void orch_init(const Args *a)
 {
     A.a = *a;
+    A.admin_fd = -1;
     A.state = IDLE;                         /* 초기값 (전이가 아니므로 fsm_set 을 거치지 않음) */
     A.running = 1;
     evq_init(&A.events);
@@ -507,6 +726,7 @@ void orch_init(const Args *a)
     if (!lcd_open(&A.lcd, err, sizeof err))
         log_msg("[LCD] 초기화 실패 (%s) — 터미널에 대신 표시", err);
 
+    admin_open();
     esp_init(&A.esp, A.a.no_esp, A.a.esp_port, on_esp_note);
 
     make_beep(BEEP_WAV);
@@ -520,17 +740,21 @@ void orch_init(const Args *a)
 void orch_run(void)
 {
     A.owner = pthread_self();               /* 이 스레드만 상태를 바꿀 수 있음 */
+    receiver_set_link_cb(on_pia_link);
     receiver_start(A.a.port, on_danger_signal);
     start_task(keyboard_loop, NULL, TASK_KEYBOARD);
+    if (A.admin_fd >= 0) start_task(admin_loop, NULL, TASK_ADMIN);
     report_ready(&A.lcd);
+    publish();
     while (A.running && !g_sigint) {
-        /* 평상시엔 이벤트가 올 때까지 무한 대기, 비상 중엔 다음 LCD 재출력 시각(timerfd)까지 */
-        wait_until(A.state == EMERGENCY ? A.next_redraw : -1);
+        /* 이벤트가 올 때까지 대기. 웹 화면 생존 신호(1초)와 비상 중 LCD 재출력 시각(timerfd)에는 깨어남 */
+        wait_until(A.state == EMERGENCY ? fmin(A.next_redraw, A.next_pub) : A.next_pub);
         EvMsg ev;
         while (A.running && !g_sigint && evq_pop(&A.events, &ev, 0))
             handle_event(&ev);
         if (A.state == EMERGENCY)
             emergency_tick();
+        if (mono() >= A.next_pub) publish();
     }
     shutdown_all(A.state == EMERGENCY);
 }

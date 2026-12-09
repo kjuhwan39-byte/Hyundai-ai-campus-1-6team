@@ -36,6 +36,15 @@
 #define LOUD_HOLD 0.2               /* 큰 소리가 이 시간 이상 이어져야 인정 */
 #define VOICE_TAIL 0.2              /* 음성이 끝난 직후 잔향 구간(초) */
 
+/* ---------------- 관리자 단계 (확인 신호가 없어도 위험이 이어지면 관리실에 알림) ---------------- */
+#define PERSIST_SEC 2.0             /* 확인 시간이 끝난 시점에 piA 위험("1")이 이만큼 이상 이어지고 있으면 관리자 단계(MANAGER)로 (확인 시간 자체가 3초 이상이라 사실상 "끝까지 1 이면") */
+#define MANAGER_STOP_SEC 60.0      /* 관리자 단계에서 위험 신호("1")가 합계 이만큼 이어지면 자동 비상정지 (신호가 없는 동안은 흐르지 않음) */
+#define MANAGER_COOLDOWN 60.0       /* 관리자가 오탐 해제한 뒤 이 시간 동안은 새 위험 신호를 무시 */
+
+/* ---------------- 관리자 웹 화면 연결 (같은 기기 안 UDP, pi_b/admin_web.py --bridge 와 같은 값) ---------------- */
+#define ADMIN_WEB_PORT 5006         /* piB(C) → 웹 서버: 상태 · 기록 */
+#define ADMIN_CMD_PORT 5007         /* 웹 서버 → piB(C): STOP_APPROVE / DISMISS / RESET (127.0.0.1 에서만 받음) */
+
 /* ---------------- knock (노크 디바운스, --test 로 튜닝) ---------------- */
 #define KNOCK_GAP 0.12              /* 이 시간 동안 펄스가 없으면 노크 1번이 끝난 것으로 봄 */
 #define KNOCK_MIN_PULSES 1          /* 한 노크에 필요한 최소 펄스 수 */
@@ -82,7 +91,7 @@
 #endif
 
 enum { TASK_ORCH, TASK_ESP_TX, TASK_ESP_RX, TASK_UDP, TASK_KNOCK, TASK_MIC, TASK_ARECORD, TASK_APLAY,
-       TASK_LCD, TASK_KEYBOARD, TASK_LOG, TASK_COUNT };
+       TASK_LCD, TASK_KEYBOARD, TASK_LOG, TASK_ADMIN, TASK_COUNT };
 #define TASK_NONE (-1)              /* 배치하지 않음 (만든 스레드의 설정을 물려받음) */
 
 typedef struct {
@@ -104,6 +113,7 @@ static const TaskConf TASKS[TASK_COUNT] __attribute__((unused)) = {
     [TASK_LCD]      = {"piB-lcd",      CORE_SYS,    0,    0},   /* 9  한 화면 0.1초 — 실시간에 부적합, 비상 중엔 1초마다 다시 그림 */
     [TASK_KEYBOARD] = {"piB-keyboard", CORE_SYS,    0,    5},   /* 10 사람 입력 */
     [TASK_LOG]      = {"piB-log",      CORE_SYS,    0,   10},   /* 11 ⑦ 덕분에 늦어도 다른 작업에 영향 없음 */
+    [TASK_ADMIN]    = {"piB-admin",    CORE_SYS,    0,    5},   /* 12 웹 화면 연결 — 늦어도 판단에 영향 없음 */
 };
 
 /* ---------------- 명령행 옵션 ---------------- */

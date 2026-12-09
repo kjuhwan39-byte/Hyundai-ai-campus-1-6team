@@ -1,0 +1,326 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>엘리베이터 관제</title>
+<style>
+:root {
+  --bg: #f2f4f6;
+  --card: #ffffff;
+  --text: #191f28;
+  --sub: #6b7684;
+  --line: #e5e8eb;
+  --blue: #3182f6;
+  --red: #f04452;
+  --red-dark: #d9303e;
+  --red-bg: #fff1f2;
+  --grey-btn: #e8ebef;
+}
+body[data-level="2"], body[data-level="3"], body[data-level="4"] { --bg: var(--red-bg); }
+
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; }
+body {
+  background: var(--bg); color: var(--text);
+  font-family: "Pretendard Variable", Pretendard, -apple-system, "Apple SD Gothic Neo",
+    "Noto Sans KR", "Malgun Gothic", system-ui, sans-serif;
+  display: flex; flex-direction: column;
+  transition: background-color .4s;
+  -webkit-font-smoothing: antialiased;
+}
+button { font: inherit; }
+:focus-visible { outline: 3px solid var(--blue); outline-offset: 2px; }
+
+header {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 20px 32px 0; font-size: 15px; color: var(--sub);
+}
+header b { color: var(--text); font-weight: 700; font-size: 17px; }
+.devices { display: flex; align-items: center; gap: 20px; }
+.devices .bad { color: var(--red); font-weight: 600; }
+.sound { background: none; border: 0; color: var(--sub); cursor: pointer; padding: 6px 0; font-size: 15px; }
+.sound.on { color: var(--blue); font-weight: 600; }
+
+.banner { display: none; margin: 16px 32px 0; padding: 14px 18px; border-radius: 14px;
+  background: var(--red); color: #fff; font-weight: 600; }
+.banner.show { display: block; }
+
+main {
+  flex: 1; min-height: 0; display: grid; gap: 20px; padding: 20px 32px 32px;
+  grid-template-columns: minmax(0, 1fr) 400px;
+}
+.left, .right { display: flex; flex-direction: column; gap: 20px; min-height: 0; }
+
+.status { padding: 24px 4px 4px; }
+.status h1 {
+  margin: 0; font-size: clamp(32px, 4.2vw, 56px); line-height: 1.25; font-weight: 800;
+  letter-spacing: -0.02em; word-break: keep-all;
+}
+.status p { margin: 12px 0 0; font-size: clamp(17px, 1.6vw, 22px); color: var(--sub); word-break: keep-all; }
+body[data-level="2"] .status h1, body[data-level="3"] .status h1, body[data-level="4"] .status h1 { color: var(--red); }
+
+.video {
+  position: relative; flex: 1; min-height: 260px; background: #191f28; border-radius: 20px;
+  overflow: hidden; display: none; align-items: center; justify-content: center;
+}
+.video.live { display: flex; }
+.video img, .video canvas { width: 100%; height: 100%; object-fit: contain; display: none; }
+.video .badge { position: absolute; top: 14px; left: 14px; background: rgba(25,31,40,.7); color: #fff;
+  font-size: 13px; padding: 5px 10px; border-radius: 8px; }
+.idle { flex: 1; min-height: 200px; border-radius: 20px; background: var(--card);
+  display: flex; align-items: center; justify-content: center; text-align: center;
+  color: var(--sub); line-height: 1.7; padding: 24px; word-break: keep-all; }
+.idle.hide { display: none; }
+
+.buttons { display: flex; flex-direction: column; gap: 12px; }
+.buttons.empty { display: none; }
+button.act {
+  position: relative; overflow: hidden; border: 0; border-radius: 18px; cursor: pointer;
+  padding: 22px 20px; font-size: 22px; font-weight: 700; text-align: center;
+  user-select: none; touch-action: manipulation; -webkit-user-select: none;
+}
+button.act small { display: block; margin-top: 4px; font-size: 14px; font-weight: 500; opacity: .75; }
+button.act span { position: relative; }
+button.act .fill { position: absolute; inset: 0 auto 0 0; width: 0; background: rgba(0,0,0,.18); }
+button.primary { background: var(--red); color: #fff; padding: 34px 20px; font-size: 28px; }
+button.primary:active { background: var(--red-dark); }
+button.secondary { background: var(--grey-btn); color: var(--text); }
+button.secondary:active { background: #d9dde2; }
+button.calm { background: var(--blue); color: #fff; }
+
+.log { background: var(--card); border-radius: 20px; padding: 20px 22px; flex: 1; min-height: 160px; overflow: auto; }
+.log h2 { margin: 0 0 8px; font-size: 16px; font-weight: 700; }
+.log ul { list-style: none; margin: 0; padding: 0; }
+.log li { display: flex; gap: 14px; padding: 10px 0; font-size: 15px; line-height: 1.45; }
+.log li + li { border-top: 1px solid var(--line); }
+.log time { color: var(--sub); font-variant-numeric: tabular-nums; flex: none; }
+.log .empty-log { color: var(--sub); padding: 10px 0; }
+
+.demo { display: none; background: var(--card); padding: 12px 32px; gap: 8px; flex-wrap: wrap;
+  align-items: center; font-size: 13px; color: var(--sub); }
+.demo.show { display: flex; }
+.demo button { background: var(--grey-btn); color: var(--text); border: 0; border-radius: 10px;
+  padding: 8px 12px; cursor: pointer; font-size: 13px; }
+.demo button.cur { background: var(--blue); color: #fff; }
+
+@media (max-width: 860px) {
+  html, body { height: auto; }
+  header { padding: 16px 20px 0; }
+  main { grid-template-columns: 1fr; padding: 12px 20px 24px; }
+  .banner { margin: 12px 20px 0; }
+  .video { min-height: 0; aspect-ratio: 16 / 9; flex: none; }
+  .idle { min-height: 120px; flex: none; }
+  .log { max-height: 300px; }
+  .demo { padding: 12px 20px; }
+}
+@media (prefers-reduced-motion: reduce) { body { transition: none; } }
+</style>
+</head>
+<body data-level="0">
+
+<header>
+  <b>엘리베이터 관제</b>
+  <div class="devices">
+    <span id="dCam">카메라 정상</span>
+    <span id="dEsp">제어 장치 정상</span>
+    <button class="sound" id="sound">소리 꺼짐</button>
+  </div>
+</header>
+<div class="banner" id="banner" role="alert"></div>
+
+<main>
+  <div class="left">
+    <section class="status">
+      <h1 id="headline">정상 운행 중</h1>
+      <p id="sub">이상 징후가 없어요</p>
+    </section>
+    <section class="idle" id="idle">경보가 울리기 전에는 승객 영상을 보여주지 않아요.<br>영상은 저장하지 않습니다.</section>
+    <section class="video" id="video">
+      <canvas id="fake" width="640" height="360"></canvas>
+      <img id="live" alt="엘리베이터 안 실시간 영상">
+      <div class="badge">실시간 · 저장 안 함</div>
+    </section>
+  </div>
+
+  <div class="right">
+    <section class="buttons empty" id="buttons"></section>
+    <section class="log">
+      <h2>기록</h2>
+      <ul id="log"></ul>
+    </section>
+  </div>
+</main>
+
+<div class="demo" id="demo">
+  <b>시연 패널</b>
+  <span>카메라</span>
+  <button data-demo="cam_yes">위험 yes</button>
+  <button data-demo="cam_no">no</button>
+  <button data-demo="cam_off">끊기</button>
+  <span>센서</span>
+  <button data-demo="scream">비명</button>
+  <button data-demo="knock">벽 두 번</button>
+  <span>키보드: s 정지 승인 · d 오탐 해제 · r RESET</span>
+</div>
+
+<script>
+const params = new URLSearchParams(location.search);
+const DEMO = params.get("demo") === "1";
+const $ = id => document.getElementById(id);
+if (DEMO) $("demo").classList.add("show");
+
+function text(s) {
+  const fl = s.floor == null ? "" : s.floor + "층 ";
+  return {
+    NORMAL:    ["정상 운행 중", "이상 징후가 없어요"],
+    SUSPECT:   ["상황을 확인하고 있어요", "승객에게 안내 중이에요. 엘리베이터는 계속 운행해요"],
+    ALERT:     [fl + "의심 상황이 감지됐어요", "영상을 보고 정지할지 판단해 주세요"],
+    CONFIRMED: ["엘리베이터를 멈추고 있어요", "가장 가까운 층에 정지하는 중이에요"],
+    REPORTED:  [fl + "엘리베이터가 멈췄어요", "경보가 울리고 있어요. 상황을 확인한 뒤 해제해 주세요"],
+  }[s.state];
+}
+
+/* 버튼: 지금 필요한 것만. 정지 승인은 실수 방지를 위해 1초 동안 누르고 있기 */
+const BTN = {
+  STOP_APPROVE: {cls: "primary",   label: "정지 승인",           hint: "1초 동안 누르고 있으세요", hold: 1000},
+  DISMISS:      {cls: "secondary", label: "오탐 해제",           hint: "정상으로 되돌려요",       hold: 0},
+  RESET:        {cls: "calm",      label: "경보 끄고 운행 재개", hint: "",                        hold: 0},
+};
+let shownButtons = "";
+function renderButtons(list) {
+  const key = list.join(",");
+  if (key === shownButtons) return;
+  shownButtons = key;
+  const box = $("buttons");
+  box.classList.toggle("empty", list.length === 0);
+  box.innerHTML = "";
+  for (const ev of list) {
+    const b = BTN[ev];
+    const el = document.createElement("button");
+    el.className = "act " + b.cls;
+    el.innerHTML = `<div class="fill"></div><span>${b.label}${b.hint ? `<small>${b.hint}</small>` : ""}</span>`;
+    wire(el, ev, b.hold);
+    box.appendChild(el);
+  }
+}
+function send(event) {
+  fetch("/api/admin", {method: "POST", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({event})}).then(poll);
+}
+function wire(el, event, hold) {
+  if (!hold) { el.onclick = () => send(event); return; }
+  const fill = el.querySelector(".fill");
+  let t0 = 0, raf = 0;
+  const stop = () => { cancelAnimationFrame(raf); t0 = 0; fill.style.width = "0"; };
+  const tick = () => {
+    const p = Math.min((performance.now() - t0) / hold, 1);
+    fill.style.width = (p * 100) + "%";
+    if (p >= 1) { stop(); send(event); } else raf = requestAnimationFrame(tick);
+  };
+  const down = e => { e.preventDefault(); t0 = performance.now(); raf = requestAnimationFrame(tick); };
+  el.addEventListener("pointerdown", down);
+  ["pointerup", "pointerleave", "pointercancel"].forEach(n => el.addEventListener(n, stop));
+  el.addEventListener("keydown", e => { if (e.key === " " || e.key === "Enter") { e.preventDefault(); send(event); } });
+}
+
+/* 영상: 경보 이후에만 연결한다 */
+let liveOn = false, videoUrl = "";
+function setVideo(show, url) {
+  if (show === liveOn && url === videoUrl) return;
+  liveOn = show; videoUrl = url;
+  $("video").classList.toggle("live", show);
+  $("idle").classList.toggle("hide", show);
+  const img = $("live"), cv = $("fake");
+  if (!show) { img.removeAttribute("src"); return; }
+  if (url) { img.src = url; img.style.display = "block"; cv.style.display = "none"; }
+  else { img.removeAttribute("src"); img.style.display = "none"; cv.style.display = "block"; }
+}
+/* 영상 주소가 없을 때 보여 주는 샘플 화면 */
+const cv = $("fake").getContext("2d");
+function drawFake(ts) {
+  if (liveOn && !videoUrl) {
+    const t = ts / 1000;
+    cv.fillStyle = "#1b222b"; cv.fillRect(0, 0, 640, 360);
+    cv.fillStyle = "#2a323d"; cv.fillRect(0, 280, 640, 80);
+    cv.strokeStyle = "#3a434f"; cv.strokeRect(40, 30, 560, 250);
+    for (const [x, c] of [[250 + Math.sin(t * 2.2) * 24, "#7aa2f7"], [380 + Math.cos(t * 2.6) * 30, "#e0af68"]]) {
+      cv.fillStyle = c; cv.beginPath(); cv.arc(x, 150, 24, 0, 7); cv.fill();
+      cv.fillRect(x - 22, 178, 44, 100);
+    }
+    cv.fillStyle = "#fff"; cv.font = "16px sans-serif"; cv.fillText("샘플 영상 (실제 카메라 연결 전)", 20, 345);
+  }
+  requestAnimationFrame(drawFake);
+}
+requestAnimationFrame(drawFake);
+
+/* 소리: 경보와 정지에 들어올 때 삑 */
+let audio = null, soundOn = false, lastLevel = 0;
+$("sound").onclick = () => {
+  soundOn = !soundOn;
+  if (soundOn && !audio) audio = new (window.AudioContext || window.webkitAudioContext)();
+  $("sound").textContent = soundOn ? "소리 켜짐" : "소리 꺼짐";
+  $("sound").classList.toggle("on", soundOn);
+};
+function beep(freq, n) {
+  if (!soundOn || !audio) return;
+  for (let i = 0; i < n; i++) {
+    const o = audio.createOscillator(), g = audio.createGain();
+    o.frequency.value = freq; o.connect(g); g.connect(audio.destination);
+    const s = audio.currentTime + i * 0.28;
+    g.gain.setValueAtTime(0.15, s); g.gain.setValueAtTime(0, s + 0.18);
+    o.start(s); o.stop(s + 0.2);
+  }
+}
+
+/* 상태 가져오기 */
+function esc(t) { return t.replace(/[&<>"]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c])); }
+let failed = 0;
+async function poll() {
+  try {
+    const s = await (await fetch("/api/state")).json();
+    failed = 0;
+    document.body.dataset.level = s.level;
+    const [h, p] = text(s);
+    $("headline").textContent = h; $("sub").textContent = p;
+    $("dCam").textContent = s.camera_offline ? "카메라 끊김" : "카메라 정상";
+    $("dCam").classList.toggle("bad", s.camera_offline);
+    $("dEsp").textContent = s.esp_offline ? "제어 장치 이상" : "제어 장치 정상";
+    $("dEsp").classList.toggle("bad", s.esp_offline);
+    const msgs = [];
+    if (s.camera_offline) msgs.push("카메라 연결이 끊겼어요. 영상 판단을 쓸 수 없어요");
+    if (s.esp_offline) msgs.push("엘리베이터 제어 장치가 응답하지 않아요");
+    if (s.signal_gone) msgs.push("위험 신호는 사라졌지만 아직 해제되지 않았어요. 영상을 확인하고 판단해 주세요");
+    if (s.core_offline) msgs.push("엘리베이터 관제 프로그램(piB)과 연결이 끊겼어요. 화면 정보가 최신이 아닐 수 있어요");
+    $("banner").textContent = msgs.join(" · ");
+    $("banner").classList.toggle("show", msgs.length > 0);
+    renderButtons(s.buttons);
+    setVideo(s.level >= 2, s.video_url);
+    $("log").innerHTML = s.log.length
+      ? s.log.map(l => `<li><time>${l.t}</time><span>${esc(l.text)}</span></li>`).join("")
+      : `<li class="empty-log">아직 기록이 없어요</li>`;
+    if (s.level > lastLevel) { if (s.level === 2) beep(880, 2); if (s.level >= 3) beep(1200, 4); }
+    lastLevel = s.level;
+    document.querySelectorAll("[data-demo]").forEach(b => b.classList.toggle("cur", "cam_" + s.cam_mode === b.dataset.demo));
+  } catch (e) {
+    if (++failed >= 3) {
+      $("banner").textContent = "서버와 연결이 끊겼어요. 지금 보이는 상태를 믿지 마세요";
+      $("banner").classList.add("show");
+    }
+  }
+}
+setInterval(poll, 500); poll();
+
+/* 시연 패널과 개발용 키 */
+if (DEMO) {
+  document.querySelectorAll("[data-demo]").forEach(b => b.onclick = () =>
+    fetch("/api/demo", {method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({action: b.dataset.demo})}).then(poll));
+  addEventListener("keydown", e => {
+    const ev = {s: "STOP_APPROVE", d: "DISMISS", r: "RESET"}[e.key];
+    if (ev) send(ev);
+  });
+}
+</script>
+</body>
+</html>

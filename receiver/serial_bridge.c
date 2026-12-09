@@ -94,6 +94,7 @@ static int esp_open(Esp *e)
     pthread_mutex_unlock(&e->fd_m);
     int again = e->connected_once;
     e->connected_once = 1;
+    if (e->notify) e->notify(ESP_NOTE_LINK_CHANGED, "");
     if (again && e->notify) e->notify(ESP_NOTE_RECONNECTED, "");   /* ESP32가 재부팅됐을 수 있음 → 상위에서 판단 */
     return 1;
 }
@@ -105,6 +106,7 @@ static void esp_reconnect(Esp *e)
     e->fd = -1;
     pthread_mutex_unlock(&e->fd_m);
     if (old >= 0) close(old);               /* 닫기는 잠금 밖에서 (tty close 는 남은 출력을 기다릴 수 있음) */
+    if (e->notify) e->notify(ESP_NOTE_LINK_CHANGED, "");   /* 끊김을 웹 화면에 알림 */
     log_msg("[ESP] 연결 대기 중... (USB 케이블 확인)");
     while (!stopping()) {
         if (esp_open(e)) {
@@ -140,6 +142,8 @@ static void esp_handle_line(Esp *e, char *raw)
     log_raw("    [ESP] %s\n", line);              /* 시각 없이 그대로 — 로그 큐로 (읽기 스레드는 출력을 기다리지 않음) */
     int fl = parse_floor(line);
     if (fl) atomic_store(&e->floor, fl);
+    if (e->notify && strcasestr(line, "EMERGENCY at floor") && strcasestr(line, "door open"))
+        e->notify(ESP_NOTE_STOPPED, "");         /* 비상 층에 서고 문이 열림 */
 
     /* ACK: 깃발을 세웠다 지우는 대신 카운터를 올림 → 확인하는 쪽은 "보내기 전 값보다 커졌는가"만 봄 */
     int is_emerg = strcasestr(line, ESP_ACK_EMERGENCY) || strcasestr(line, ESP_ACK_EMERGENCY_DUP);
@@ -416,6 +420,15 @@ void esp_poll_floor(Esp *e)
 }
 
 int esp_floor(Esp *e) { return atomic_load(&e->floor); }
+
+int esp_connected(Esp *e)
+{
+    if (e->no_esp) return 0;
+    pthread_mutex_lock(&e->fd_m);
+    int ok = e->fd >= 0;
+    pthread_mutex_unlock(&e->fd_m);
+    return ok;
+}
 
 int esp_flush(Esp *e, double timeout)
 {
