@@ -49,7 +49,7 @@
 
 static const char *STATE_NAME[] = {"IDLE", "ALERT", "EMERGENCY", "MANAGER"};
 enum { CONF_NONE, CONF_VOICE, CONF_KNOCK };
-enum { MW_NONE, MW_VOICE, MW_KNOCK, MW_APPROVE, MW_AUTO, MW_DISMISS, MW_CLEARED };   /* 관리자 단계가 끝난 이유 */
+enum { MW_NONE, MW_VOICE, MW_KNOCK, MW_APPROVE, MW_AUTO, MW_DISMISS };   /* 관리자 단계가 끝난 이유 */
 
 /* 다른 스레드가 큐에 넣는 이벤트 종류 */
 enum {
@@ -578,9 +578,10 @@ static void go_emergency(const char *why)
 
 /* 관리자 단계: 확인 신호(비명 · 노크)는 없었지만 piA 위험 신호가 끝나지 않을 때.
  * 엘리베이터는 멈추지 않고 웹 화면에 정지 승인 / 오탐 해제를 띄워 관리실 판단을 기다림.
- *   - 큰 소리 · 노크 2번 / 웹 "정지 승인" / MANAGER_STOP_SEC 지나도 계속 → 비상 정지
+ *   - 큰 소리 · 노크 2번 / 웹 "정지 승인" / 위험 신호("1")가 합계 MANAGER_STOP_SEC 이어지면 → 비상 정지
  *   - 웹 "오탐 해제" → 평상시 (MANAGER_COOLDOWN 동안 새 신호 무시)
- *   - piA 가 MANAGER_CLEAR_SEC 동안 계속 "0" → 오탐으로 보고 평상시 */
+ *   - piA 가 "0" 으로 돌아가도 자동으로 평상시가 되지 않음 (폭력이 멈춰도 다친 사람이 있을 수 있음 →
+ *     나가는 길은 관리자의 판단뿐). 신호가 없는 동안은 자동 정지 시간도 흐르지 않음 */
 static int manager_wait(void)
 {
     double base;
@@ -591,18 +592,14 @@ static int manager_wait(void)
     knock_set_listener(A.knock, on_knock);
 
     int result = MW_NONE;
-    double t0 = mono(), zero_since = -1;
+    double danger_acc = 0, last = mono();                   /* 위험 신호("1")가 이어진 시간의 합 */
     while (A.running && !g_sigint) {
         double now = mono();
+        if (receiver_danger_for() > 0) danger_acc += now - last;
+        last = now;
         publish();
-        if (now - t0 >= MANAGER_STOP_SEC) { result = MW_AUTO; break; }
-        if (receiver_link_ok() && receiver_danger_for() == 0) {      /* piA 가 "0" 을 계속 보내는 중 */
-            if (zero_since < 0) zero_since = now;
-            if (now - zero_since >= MANAGER_CLEAR_SEC) { result = MW_CLEARED; break; }
-        } else {
-            zero_since = -1;
-        }
-        wait_until(fmin(t0 + MANAGER_STOP_SEC, now + 0.5));
+        if (danger_acc >= MANAGER_STOP_SEC) { result = MW_AUTO; break; }
+        wait_until(now + 0.5);
         EvMsg ev;
         while (result == MW_NONE && evq_pop(&A.events, &ev, 0)) {
             if (ev.type == EV_LOUD) {
@@ -640,10 +637,6 @@ static void run_manager(void)
     case MW_DISMISS:
         A.cooldown_until = mono() + MANAGER_COOLDOWN;
         fsm_set(IDLE, "관리자 오탐 해제");
-        report_ready(&A.lcd);
-        break;
-    case MW_CLEARED:
-        fsm_set(IDLE, "위험 신호 사라짐 → 오탐으로 보고 평상시 복귀");
         report_ready(&A.lcd);
         break;
     default:

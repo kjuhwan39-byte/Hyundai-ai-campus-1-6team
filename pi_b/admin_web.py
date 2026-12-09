@@ -263,6 +263,7 @@ class BridgeHub:
                 "camera_offline": bool(st) and not st.get("pia"),
                 "esp_offline": bool(st) and not st.get("esp"),
                 "core_offline": not alive,
+                "signal_gone": name == "MANAGER" and bool(st.get("pia")) and not st.get("danger_sec"),
                 "buttons": buttons if alive else [],
                 "log": self.log[::-1][:40],
                 "video_url": self.video_url, "demo": False, "cam_mode": None,

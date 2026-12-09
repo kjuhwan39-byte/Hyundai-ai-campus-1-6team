@@ -290,6 +290,7 @@ async function poll() {
     const msgs = [];
     if (s.camera_offline) msgs.push("카메라 연결이 끊겼어요. 영상 판단을 쓸 수 없어요");
     if (s.esp_offline) msgs.push("엘리베이터 제어 장치가 응답하지 않아요");
+    if (s.signal_gone) msgs.push("위험 신호는 사라졌지만 아직 해제되지 않았어요. 영상을 확인하고 판단해 주세요");
     if (s.core_offline) msgs.push("엘리베이터 관제 프로그램(piB)과 연결이 끊겼어요. 화면 정보가 최신이 아닐 수 있어요");
     $("banner").textContent = msgs.join(" · ");
     $("banner").classList.toggle("show", msgs.length > 0);
