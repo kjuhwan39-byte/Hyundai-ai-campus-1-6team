@@ -2,3 +2,6 @@ state_sender
 violence_log.csv
 __pycache__/
 *:Zone.Identifier
+*.o
+receiver/piB_main
+sender/sender

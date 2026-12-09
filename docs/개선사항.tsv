@@ -1,0 +1,10 @@
+순위	개선 항목	관련 학습 개념	기대 효과
+1	상태 변경 단일화	Race Condition, FSM	동작 꼬임 방지
+2	LCD 비동기 처리	Thread, Queue	제어 지연 감소
+3	ESP32 통신 개선	Mutex, IPC, ACK	통신 안정성
+4	이벤트 기반 처리	epoll, Event	응답 지연 감소
+5	타이머 개선	timerfd, Monotonic Clock	시간 정확성
+6	Lock 점유 시간 최소화	Critical Section	스레드 대기 감소
+7	로그 비동기 처리	Producer-Consumer	출력 지연 감소
+8	작업별 우선순위 설정	Linux Scheduling	중요 작업 우선 실행
+9	CPU 코어 분리	CPU Affinity	작업 간 간섭 감소
