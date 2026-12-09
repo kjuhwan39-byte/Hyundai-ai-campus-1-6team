@@ -27,6 +27,8 @@ typedef enum {
     ESP_NOTE_ACK_OK,        /* w / e 를 ESP32가 처리했다고 응답함 */
     ESP_NOTE_ACK_FAIL,      /* 재전송까지 했지만 응답 없음 (또는 연결 끊김) */
     ESP_NOTE_RECONNECTED,   /* USB가 끊겼다가 다시 연결됨 (ESP32가 재부팅됐을 수 있음) */
+    ESP_NOTE_LINK_CHANGED,  /* USB 연결됨 / 끊김이 바뀜 (esp_connected() 로 확인) — 웹 화면 표시용 */
+    ESP_NOTE_STOPPED,       /* 비상 정지 완료: "EMERGENCY at floor N: door open" 줄을 읽음 */
 } EspNote;
 typedef void (*esp_notify_cb)(EspNote what, const char *cmd);   /* 다른 스레드에서 불림 — 이벤트 큐에 넣기만 할 것 */
 
@@ -62,6 +64,7 @@ void esp_init(Esp *e, int no_esp, const char *port, esp_notify_cb notify);  /* �
 int esp_send(Esp *e, const char *cmd);   /* 큐에 넣고 바로 돌아옴 (넣었으면 1). w / e 는 응답 확인 · 재전송, 결과는 notify 로 */
 int esp_send_noack(Esp *e, const char *cmd);   /* 응답 확인 없이 한 번만 보냄 (평상시 동기화용 e 등) */
 void esp_poll_floor(Esp *e);             /* 현재 층 조회 요청 (가장 낮은 우선순위, 중복 요청은 합침) */
+int esp_connected(Esp *e);               /* USB 시리얼이 열려 있으면 1 (--no-esp 면 0) */
 int esp_floor(Esp *e);                   /* ESP32 출력에서 읽은 현재 층 (0 = 모름) */
 int esp_flush(Esp *e, double timeout);   /* 큐에 넣은 명령을 다 보낼 때까지 대기. 다 보냈으면 1 */
 void esp_close(Esp *e);                  /* 's' 전송 → 다 보낼 때까지 대기 → 포트 닫기 */

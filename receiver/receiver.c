@@ -15,11 +15,25 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 
+static pthread_mutex_t g_link_m = PTHREAD_MUTEX_INITIALIZER;
 static int g_port;
 static receiver_cb g_on_danger;
 
-static pthread_mutex_t g_link_m = PTHREAD_MUTEX_INITIALIZER;
 static double g_last_rx = -1;          /* 마지막으로 piA 신호를 받은 시각 (-1 = 아직 없음) */
+static int g_cur_danger;               /* 마지막으로 받은 값이 "1" 인가 (g_link_m 으로 보호) */
+static double g_danger_since;          /* 위험("1")이 이어지기 시작한 시각 */
+static receiver_link_cb g_on_link;
+
+void receiver_set_link_cb(receiver_link_cb cb) { g_on_link = cb; }
+
+double receiver_danger_for(void)
+{
+    pthread_mutex_lock(&g_link_m);
+    double t = (g_cur_danger && g_last_rx >= 0 && mono() - g_last_rx <= UDP_LINK_TIMEOUT)
+                   ? mono() - g_danger_since : 0;
+    pthread_mutex_unlock(&g_link_m);
+    return t;
+}
 
 int receiver_link_ok(void)
 {
@@ -67,6 +81,7 @@ static void *udp_loop(void *arg)
             if (link_ok && mono() - last_rx >= UDP_LINK_TIMEOUT) {
                 log_msg("[UDP][주의] piA 신호 %.1f초 이상 수신 없음 — piA 프로그램/Wi-Fi 확인", UDP_LINK_TIMEOUT);
                 link_ok = 0;
+                if (g_on_link) g_on_link(0);
             }
             continue;
         }
@@ -85,10 +100,19 @@ static void *udp_loop(void *arg)
         if (!link_ok) {
             log_msg(ever ? "[UDP] piA 신호 다시 수신 — 연결 복구" : "[UDP] piA 연결 확인");
             link_ok = ever = 1;
+            if (g_on_link) g_on_link(1);
         }
 
         buf[n] = '\0';
         char *value = strip(buf);
+        pthread_mutex_lock(&g_link_m);                /* 위험이 이어진 시간 추적 (매 패킷마다) */
+        if (strcmp(value, "1") == 0) {
+            if (!g_cur_danger) g_danger_since = last_rx;
+            g_cur_danger = 1;
+        } else if (strcmp(value, "0") == 0) {
+            g_cur_danger = 0;
+        }
+        pthread_mutex_unlock(&g_link_m);
         if (!has_last || strcmp(value, last) != 0) {
             char ip[INET_ADDRSTRLEN];
             inet_ntop(AF_INET, &from.sin_addr, ip, sizeof ip);
