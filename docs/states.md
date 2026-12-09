@@ -2,6 +2,7 @@
 
 > **초안 (D1 반영 2판).** 숫자와 `결정 필요` 항목은 팀에서 확정한 뒤 `orchestrator.py`와 테스트에 그대로 옮긴다.
 > orchestrator는 Pi B에서 위험 단계를 결정하는 유일한 주체다 (README 참고).
+> 이 문서의 1~8절은 Python 시연용 설계(`pi_b/orchestrator.py`)이고, **실제 Pi B C 프로그램의 상태와 관리자 단계는 9절**에 있다.
 >
 > **설계 원칙:** 모델 오탐이 많으므로 **"관리자에게 알리는 것"과 "엘리베이터를 세우는 것"을 분리**한다. 카메라만으로는 알리기까지만 하고, 정지는 사람(승객 비명·노크, 관리자) 확인이나 오래 이어진 위험 신호가 있을 때만 한다.
 
@@ -177,3 +178,36 @@ Pi B에 작은 웹 서버를 두고, 관리자가 브라우저로 접속해 상�
 | 4 | 관리자가 **RESET** 버튼을 누름 | 경보 꺼지고 정상 복귀 | T14 |
 
 발표장에서 카메라나 Wi-Fi가 말썽일 수 있으니 시연은 **미리 녹화**해 두고 라이브와 같이 준비한다.
+
+## 9. 실제 구현(C, `receiver/orchestrator.c`)의 상태와 관리자 단계
+
+C 프로그램은 상태가 4개이고, 이 문서의 5단계 이름과 아래처럼 대응한다. 그림은 [docs/elevator_state_flow.png](elevator_state_flow.png).
+
+![상태 전이도](elevator_state_flow.png)
+
+| C 상태 | 이 문서의 상태 | 웹 화면 | 엘리베이터 |
+| --- | --- | --- | --- |
+| `IDLE` | NORMAL (0) | 정상 | 운행 |
+| `ALERT` | SUSPECT (1) | 의심 | 운행 (확인 음성 + 3초) |
+| `MANAGER` | ALERT (2) | 경보, 버튼 **정지 승인 / 오탐 해제** | **운행 유지**, 관리자 판단 대기 |
+| `EMERGENCY` | CONFIRMED (3) → REPORTED (4) | 정지 중 → 신고, 버튼 **RESET** | 정지 → 문 열림, 조작 잠금 (REPORTED는 ESP32가 `EMERGENCY at floor N: door open`을 보낸 뒤) |
+
+### 전이 (C)
+
+| 현재 | 이벤트 · 조건 | 다음 | 비고 |
+| --- | --- | --- | --- |
+| IDLE | piA 신호 `0→1` (또는 키보드 `t`) | ALERT | `MANAGER_COOLDOWN` 중에는 무시 |
+| ALERT | 큰 소리 0.2초 이상 · 노크 2번 (음성 + `CONFIRM_WINDOW` 3초 안) | EMERGENCY | 안내 음성을 바로 끊고 `w` 전송 |
+| ALERT | 확인 없음 + piA 링크 정상 + 위험 신호(`1`)가 `PERSIST_SEC`(2초) 이상 지속 | MANAGER | **정지하지 않음** |
+| ALERT | 확인 없음 + 위험 신호 지속 없음 | IDLE | 오탐으로 봄 |
+| MANAGER | 큰 소리 · 노크 2번 | EMERGENCY | |
+| MANAGER | 웹 `STOP_APPROVE` | EMERGENCY | |
+| MANAGER | 위험 신호(`1`)가 들어온 시간의 합이 `MANAGER_STOP_SEC` (시험 중 60초) | EMERGENCY | 신호가 없는 동안은 시간이 흐르지 않음 |
+| MANAGER | 웹 `DISMISS` | IDLE | `MANAGER_COOLDOWN`(60초) 동안 새 신호 무시 |
+| MANAGER | piA가 `0`으로 돌아감 | **그대로 MANAGER** | 자동 복귀 없음. 웹에 "위험 신호는 사라졌지만 확인 필요" 표시 |
+| EMERGENCY | `e` 또는 웹 `RESET` + ESP32 해제 응답 | IDLE | `E`(대문자)는 ESP32 확인 없이 강제 해제 |
+
+**왜 MANAGER에서 자동 복귀하지 않는가:** 폭력이 잠깐 멈추거나 가해자가 떠나 모델이 `0`을 내도 피해자는 다쳐 있을 수 있다. 이미 위험 신호가 확인 시간 동안 이어져 MANAGER까지 왔다면, 신호가 사라진 것을 오탐의 증거로 볼 수 없으므로 나가는 길은 관리자의 판단뿐이다.
+
+웹과 C 프로그램은 같은 PC에서 로컬 UDP(상태 5006, 명령 5007)로 통신한다. 자세한 내용은 [web_bridge.md](web_bridge.md).
+
