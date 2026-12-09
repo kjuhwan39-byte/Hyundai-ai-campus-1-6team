@@ -3,152 +3,739 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>엘리베이터 관제</title>
-<style>
-:root {
-  --bg: #f2f4f6;
-  --card: #ffffff;
-  --text: #191f28;
-  --sub: #6b7684;
-  --line: #e5e8eb;
-  --blue: #3182f6;
-  --red: #f04452;
-  --red-dark: #d9303e;
-  --red-bg: #fff1f2;
-  --grey-btn: #e8ebef;
-}
-body[data-level="2"], body[data-level="3"], body[data-level="4"] { --bg: var(--red-bg); }
+<title>현대 AI 안전 관제 시스템</title>
 
-* { box-sizing: border-box; }
-html, body { margin: 0; height: 100%; }
-body {
-  background: var(--bg); color: var(--text);
-  font-family: "Pretendard Variable", Pretendard, -apple-system, "Apple SD Gothic Neo",
-    "Noto Sans KR", "Malgun Gothic", system-ui, sans-serif;
-  display: flex; flex-direction: column;
-  transition: background-color .4s;
-  -webkit-font-smoothing: antialiased;
+<style>
+
+:root {
+  --green: #009944;
+  --yellow: #FABE00;
+  --red: #dc2626;
+  --accent: #009944;
+  --bg: #f3f6f4;
+  --card: #ffffff;
+  --text: #182820;
+  --sub: #68766e;
+  --line: #dce5df;
 }
-button { font: inherit; }
-:focus-visible { outline: 3px solid var(--blue); outline-offset: 2px; }
+
+* {
+  box-sizing: border-box;
+}
+
+html {
+  min-height: 100%;
+  overflow-y: auto;
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  background: var(--bg);
+  color: var(--text);
+  font-family: Pretendard, "Noto Sans KR",
+    "Malgun Gothic", system-ui, sans-serif;
+  display: flex;
+  flex-direction: column;
+}
+
+body[data-level="1"] {
+  --accent: #a17a00;
+}
+
+body[data-level="2"] {
+  --accent: #d97706;
+}
+
+body[data-level="3"],
+body[data-level="4"] {
+  --accent: #dc2626;
+}
+
+button {
+  font: inherit;
+  cursor: pointer;
+}
+
+:focus-visible {
+  outline: 3px solid var(--yellow);
+  outline-offset: 3px;
+}
+
+/* Header */
 
 header {
-  display: flex; align-items: center; justify-content: space-between;
-  padding: 20px 32px 0; font-size: 15px; color: var(--sub);
+  background: #ffffff;
+  border-top: 5px solid var(--green);
+  border-bottom: 1px solid var(--line);
+  padding: 20px 32px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
 }
-header b { color: var(--text); font-weight: 700; font-size: 17px; }
-.devices { display: flex; align-items: center; gap: 20px; }
-.devices .bad { color: var(--red); font-weight: 600; }
-.sound { background: none; border: 0; color: var(--sub); cursor: pointer; padding: 6px 0; font-size: 15px; }
-.sound.on { color: var(--blue); font-weight: 600; }
 
-.banner { display: none; margin: 16px 32px 0; padding: 14px 18px; border-radius: 14px;
-  background: var(--red); color: #fff; font-weight: 600; }
-.banner.show { display: block; }
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+}
+
+.brand-icon {
+  width: 65px;
+  height: 65px;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+
+.brand-icon canvas {
+  width: 58px;
+  height: 58px;
+  object-fit: contain;
+}
+
+.brand b {
+  color: #153d2d;
+  font-size: 23px;
+  letter-spacing: 1.5px;
+}
+
+.brand small {
+  display: block;
+  margin-top: 6px;
+  color: var(--sub);
+  font-size: 13px;
+}
+
+.devices {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.devices span,
+.sound {
+  padding: 11px 16px;
+  border-radius: 8px;
+  border: 1px solid #d6e5db;
+  background: #f0f7f2;
+  font-size: 13px;
+  color: #007a36;
+  font-weight: 600;
+}
+
+.devices span::before {
+  content: "● ";
+}
+
+.devices .bad {
+  background: #fef2f2;
+  color: var(--red);
+  border-color: #fecaca;
+}
+
+.sound {
+  background: #ffffff;
+  color: var(--sub);
+}
+
+.sound.on {
+  background: #e4f5e9;
+  color: #007a36;
+}
+
+/* Warning */
+
+.banner {
+  display: none;
+  margin: 20px 32px 0;
+  padding: 17px 20px;
+  border: 1px solid #fecaca;
+  border-left: 5px solid var(--red);
+  border-radius: 10px;
+  background: #fff0f0;
+  color: #b91c1c;
+  font-weight: 700;
+}
+
+.banner.show {
+  display: block;
+}
+
+/* Layout */
 
 main {
-  flex: 1; min-height: 0; display: grid; gap: 20px; padding: 20px 32px 32px;
-  grid-template-columns: minmax(0, 1fr) 400px;
+  flex: 1 0 auto;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 380px;
+  gap: 24px;
+  padding: 28px 32px;
+  align-items: stretch;
 }
-.left, .right { display: flex; flex-direction: column; gap: 20px; min-height: 0; }
 
-.status { padding: 24px 4px 4px; }
-.status h1 {
-  margin: 0; font-size: clamp(32px, 4.2vw, 56px); line-height: 1.25; font-weight: 800;
-  letter-spacing: -0.02em; word-break: keep-all;
+.left, .right {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
 }
-.status p { margin: 12px 0 0; font-size: clamp(17px, 1.6vw, 22px); color: var(--sub); word-break: keep-all; }
-body[data-level="2"] .status h1, body[data-level="3"] .status h1, body[data-level="4"] .status h1 { color: var(--red); }
+
+/* Status */
+
+.status {
+  background: white;
+  border: 1px solid var(--line);
+  border-left: 6px solid var(--accent);
+  border-radius: 12px;
+  padding: 28px;
+  box-shadow: 0 3px 12px #183d2a06;
+}
+
+.eyebrow {
+  font-size: 11px;
+  letter-spacing: 2px;
+  color: #007a36;
+  font-weight: 800;
+}
+
+.status h1 {
+  color: var(--accent);
+  font-size: clamp(28px, 3vw, 43px);
+  margin: 15px 0 8px;
+  letter-spacing: -1.5px;
+}
+
+.status p {
+  color: var(--sub);
+  margin: 0;
+  font-size: 16px;
+}
+
+/* Five stages */
+
+.stages {
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  gap: 10px;
+}
+
+.stages span {
+  background: #ffffff;
+  color: #68766e;
+  border: 1px solid var(--line);
+  padding: 16px 5px;
+  border-radius: 8px;
+  text-align: center;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+body[data-level="0"] .stages span:nth-child(1),
+body[data-level="1"] .stages span:nth-child(2),
+body[data-level="2"] .stages span:nth-child(3),
+body[data-level="3"] .stages span:nth-child(4),
+body[data-level="4"] .stages span:nth-child(5) {
+  color: var(--accent);
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 8%, white);
+  box-shadow: inset 0 -4px var(--accent);
+}
+
+/* Monitoring */
+
+.monitor {
+  background: white;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 22px;
+  flex: 1;
+}
+
+.section-title {
+  border-left: 5px solid var(--yellow);
+  padding-left: 12px;
+  font-size: 18px;
+  font-weight: 700;
+  margin-bottom: 20px;
+}
+
+.section-title small {
+  display: block;
+  font-size: 11px;
+  letter-spacing: 1.3px;
+  color: var(--sub);
+  margin-top: 5px;
+}
+
+.idle {
+  min-height: 340px;
+  background: #f3f7f4;
+  border: 1px dashed #c7d9cd;
+  border-radius: 10px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 16px;
+  text-align: center;
+  padding: 30px 20px;
+}
+
+.idle.hide {
+  display: none;
+}
+
+.privacy-icon {
+  width: 76px;
+  height: 76px;
+  background: #e2f2e7;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  color: var(--green);
+  flex-shrink: 0;
+}
+
+.idle strong {
+  color: #153d2d;
+  font-size: 22px;
+}
+
+.idle small {
+  color: var(--sub);
+  font-size: 14px;
+  line-height: 1.9;
+}
 
 .video {
-  position: relative; flex: 1; min-height: 260px; background: #191f28; border-radius: 20px;
-  overflow: hidden; display: none; align-items: center; justify-content: center;
+  position: relative;
+  display: none;
+  background: #17211c;
+  border-radius: 10px;
+  overflow: hidden;
+  aspect-ratio: 16 / 9;
+  align-items: center;
+  justify-content: center;
 }
-.video.live { display: flex; }
-.video img, .video canvas { width: 100%; height: 100%; object-fit: contain; display: none; }
-.video .badge { position: absolute; top: 14px; left: 14px; background: rgba(25,31,40,.7); color: #fff;
-  font-size: 13px; padding: 5px 10px; border-radius: 8px; }
-.idle { flex: 1; min-height: 200px; border-radius: 20px; background: var(--card);
-  display: flex; align-items: center; justify-content: center; text-align: center;
-  color: var(--sub); line-height: 1.7; padding: 24px; word-break: keep-all; }
-.idle.hide { display: none; }
 
-.buttons { display: flex; flex-direction: column; gap: 12px; }
-.buttons.empty { display: none; }
+.video.live {
+  display: flex;
+}
+
+.video img,
+.video canvas {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: none;
+}
+
+.video .badge {
+  position: absolute;
+  left: 15px;
+  top: 15px;
+  background: #17211cdd;
+  color: white;
+  border-radius: 6px;
+  padding: 8px 12px;
+  font-size: 12px;
+}
+
+/* Event log */
+
+.log {
+  background: white;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 24px;
+  flex: 1;
+  min-height: 300px;
+  max-height: 680px;
+  overflow-y: auto;
+}
+
+.log h2 {
+  font-size: 19px;
+  margin: 0;
+  padding-bottom: 18px;
+  border-bottom: 2px solid #009944;
+}
+
+.log h2 small {
+  display: block;
+  font-size: 11px;
+  letter-spacing: 1.5px;
+  color: var(--sub);
+  margin-top: 7px;
+}
+
+.log ul {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+
+.log li {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+  padding: 16px 0;
+  border-bottom: 1px solid #edf1ee;
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.log li span {
+  overflow-wrap: anywhere;
+}
+
+.log time {
+  color: #007a36;
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  flex: none;
+}
+
+.log .empty-log {
+  color: var(--sub);
+}
+
+/* Control buttons */
+
+.buttons {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.buttons.empty {
+  display: none;
+}
+
 button.act {
-  position: relative; overflow: hidden; border: 0; border-radius: 18px; cursor: pointer;
-  padding: 22px 20px; font-size: 22px; font-weight: 700; text-align: center;
-  user-select: none; touch-action: manipulation; -webkit-user-select: none;
+  position: relative;
+  overflow: hidden;
+  border: 0;
+  border-radius: 10px;
+  padding: 22px;
+  font-size: 19px;
+  font-weight: 700;
+  user-select: none;
+  touch-action: manipulation;
 }
-button.act small { display: block; margin-top: 4px; font-size: 14px; font-weight: 500; opacity: .75; }
-button.act span { position: relative; }
-button.act .fill { position: absolute; inset: 0 auto 0 0; width: 0; background: rgba(0,0,0,.18); }
-button.primary { background: var(--red); color: #fff; padding: 34px 20px; font-size: 28px; }
-button.primary:active { background: var(--red-dark); }
-button.secondary { background: var(--grey-btn); color: var(--text); }
-button.secondary:active { background: #d9dde2; }
-button.calm { background: var(--blue); color: #fff; }
 
-.log { background: var(--card); border-radius: 20px; padding: 20px 22px; flex: 1; min-height: 160px; overflow: auto; }
-.log h2 { margin: 0 0 8px; font-size: 16px; font-weight: 700; }
-.log ul { list-style: none; margin: 0; padding: 0; }
-.log li { display: flex; gap: 14px; padding: 10px 0; font-size: 15px; line-height: 1.45; }
-.log li + li { border-top: 1px solid var(--line); }
-.log time { color: var(--sub); font-variant-numeric: tabular-nums; flex: none; }
-.log .empty-log { color: var(--sub); padding: 10px 0; }
-
-.demo { display: none; background: var(--card); padding: 12px 32px; gap: 8px; flex-wrap: wrap;
-  align-items: center; font-size: 13px; color: var(--sub); }
-.demo.show { display: flex; }
-.demo button { background: var(--grey-btn); color: var(--text); border: 0; border-radius: 10px;
-  padding: 8px 12px; cursor: pointer; font-size: 13px; }
-.demo button.cur { background: var(--blue); color: #fff; }
-
-@media (max-width: 860px) {
-  html, body { height: auto; }
-  header { padding: 16px 20px 0; }
-  main { grid-template-columns: 1fr; padding: 12px 20px 24px; }
-  .banner { margin: 12px 20px 0; }
-  .video { min-height: 0; aspect-ratio: 16 / 9; flex: none; }
-  .idle { min-height: 120px; flex: none; }
-  .log { max-height: 300px; }
-  .demo { padding: 12px 20px; }
+button.act small {
+  display: block;
+  font-size: 13px;
+  margin-top: 6px;
 }
-@media (prefers-reduced-motion: reduce) { body { transition: none; } }
+
+button.act span {
+  position: relative;
+}
+
+button.act .fill {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 0;
+  background: #00000025;
+}
+
+button.primary {
+  background: var(--red);
+  color: white;
+  padding: 28px 20px;
+}
+
+button.secondary {
+  background: white;
+  color: #34433b;
+  border: 1px solid var(--line);
+}
+
+button.calm {
+  background: #007a36;
+  color: white;
+}
+
+button.act:hover {
+  filter: brightness(.96);
+}
+
+/* Demo panel */
+
+.demo {
+  display: none;
+  background: white;
+  padding: 16px 32px;
+  gap: 10px;
+  flex-wrap: wrap;
+  align-items: center;
+  border-top: 1px solid var(--line);
+  color: var(--sub);
+  font-size: 13px;
+}
+
+.demo.show {
+  display: flex;
+}
+
+.demo b {
+  color: #007a36;
+}
+
+.demo button {
+  background: #f0f4f1;
+  border: 1px solid var(--line);
+  color: var(--text);
+  border-radius: 7px;
+  padding: 9px 14px;
+}
+
+.demo button.cur {
+  background: #007a36;
+  border-color: #007a36;
+  color: white;
+}
+
+/* Footer */
+
+.footer {
+  background: #153d2d;
+  color: #ffffff;
+  padding: 18px 32px;
+  display: flex;
+  justify-content: space-between;
+  gap: 15px;
+  flex-wrap: wrap;
+  font-size: 11px;
+  letter-spacing: 1px;
+  border-top: 3px solid var(--yellow);
+}
+
+header, .banner, .demo, .footer {
+  flex-shrink: 0;
+}
+
+::-webkit-scrollbar {
+  width: 8px;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #b9cbbf;
+  border-radius: 10px;
+}
+
+@media (max-width: 1000px) {
+  main {
+    grid-template-columns: 1fr;
+    padding: 20px;
+  }
+
+  header {
+    flex-wrap: wrap;
+    padding: 20px;
+  }
+
+  .log {
+    max-height: 420px;
+  }
+
+  .banner {
+    margin: 16px 20px 0;
+  }
+}
+
+@media (max-width: 560px) {
+  .brand b {
+    font-size: 17px;
+  }
+
+  .brand small {
+    font-size: 11px;
+  }
+
+  .stages {
+    gap: 4px;
+  }
+
+  .stages span {
+    font-size: 11px;
+    padding: 12px 2px;
+  }
+
+  .idle {
+    min-height: 260px;
+  }
+}
+
+
+/* ELEVATOR LOGO START */
+
+.elevator-logo {
+  display: none;
+  width: min(300px, 85%);
+  height: auto;
+  object-fit: contain;
+  margin-bottom: 15px;
+}
+
+body[data-level="0"] .elevator-logo {
+  display: block;
+}
+
+body[data-level="0"] .privacy-icon {
+  display: none;
+}
+
+/* ELEVATOR LOGO END */
+
+
+/* HEADER DESIGN START */
+
+header {
+  padding: 22px 32px;
+  border-image: linear-gradient(
+    to right, #009944 80%, #FABE00 80%
+  ) 1;
+}
+
+.brand {
+  gap: 20px;
+}
+
+.brand-icon {
+  width: 76px;
+  height: 58px;
+  padding-right: 20px;
+  border-right: 1px solid #dce5df;
+}
+
+.brand-icon canvas {
+  width: 52px;
+  height: 52px;
+}
+
+.brand-label {
+  color: #00874b;
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 1.8px;
+  margin-bottom: 5px;
+}
+
+.brand b {
+  display: block;
+  color: #18352a;
+  font-size: clamp(20px, 2vw, 27px);
+  font-weight: 800;
+  letter-spacing: -1px;
+}
+
+.brand small {
+  color: #78867e;
+  font-size: 12px;
+  letter-spacing: 0.2px;
+  margin-top: 5px;
+}
+
+/* HEADER DESIGN END */
+
 </style>
 </head>
+
 <body data-level="0">
 
 <header>
-  <b>엘리베이터 관제</b>
+  <div class="brand">
+    <div class="brand-icon">
+      <img id="brandSource" src="data:image/png;base64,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" hidden alt="">
+      <canvas id="brandLogo" role="img"
+        aria-label="현대그룹 심벌"></canvas>
+    </div>
+    <div>
+      <div class="brand-label">SMART SAFETY MANAGEMENT</div>
+      <b>승강기 통합 안전관제</b>
+      <small>관리사무소 전용 모니터링 시스템</small>
+    </div>
+  </div>
+
   <div class="devices">
     <span id="dCam">카메라 정상</span>
     <span id="dEsp">제어 장치 정상</span>
     <button class="sound" id="sound">소리 꺼짐</button>
   </div>
 </header>
+
 <div class="banner" id="banner" role="alert"></div>
 
 <main>
   <div class="left">
+
     <section class="status">
+      <div class="eyebrow">SYSTEM STATUS</div>
       <h1 id="headline">정상 운행 중</h1>
-      <p id="sub">이상 징후가 없어요</p>
+      <p id="sub">현재 이상 징후가 없습니다.</p>
     </section>
-    <section class="idle" id="idle">경보가 울리기 전에는 승객 영상을 보여주지 않아요.<br>영상은 저장하지 않습니다.</section>
-    <section class="video" id="video">
-      <canvas id="fake" width="640" height="360"></canvas>
-      <img id="live" alt="엘리베이터 안 실시간 영상">
-      <div class="badge">실시간 · 저장 안 함</div>
+
+    <div class="stages">
+      <span>01 정상</span>
+      <span>02 의심</span>
+      <span>03 경보</span>
+      <span>04 정지 중</span>
+      <span>05 정지 완료</span>
+    </div>
+
+    <section class="monitor">
+
+      <div class="section-title">
+        실시간 모니터링
+        <small>LIVE MONITORING / CAM 01</small>
+      </div>
+
+      <section class="idle" id="idle">
+        <img class="elevator-logo" src="data:image/svg+xml;base64,PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0idXRmLTgiPz4NCjwhLS0gR2VuZXJhdG9yOiBBZG9iZSBJbGx1c3RyYXRvciAyNy4yLjAsIFNWRyBFeHBvcnQgUGx1Zy1JbiAuIFNWRyBWZXJzaW9uOiA2LjAwIEJ1aWxkIDApICAtLT4NCjxzdmcgdmVyc2lvbj0iMS4xIiBpZD0i66CI7J207Ja0XzEiIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyIgeG1sbnM6eGxpbms9Imh0dHA6Ly93d3cudzMub3JnLzE5OTkveGxpbmsiIHg9IjBweCINCgkgeT0iMHB4IiB2aWV3Qm94PSIwIDAgNzIwIDg0LjE1NCIgZW5hYmxlLWJhY2tncm91bmQ9Im5ldyAwIDAgNzIwIDg0LjE1NCIgeG1sOnNwYWNlPSJwcmVzZXJ2ZSI+DQo8Zz4NCgk8cG9seWdvbiBmaWxsPSIjRkZCMzAwIiBwb2ludHM9IjQ4LjU3OCwwIDAsODQuMTU0IDExLjQzNyw4NC4xNTQgNTQuMjkxLDkuOTA0IAkiLz4NCgk8cG9seWdvbiBmaWxsPSIjMDA4ODM3IiBwb2ludHM9IjExLjQzNyw4NC4xNTQgNjAuMDEsMCAxMDguNTc3LDg0LjE1NCAJIi8+DQo8L2c+DQo8Zz4NCgk8Zz4NCgkJPHBhdGggZmlsbD0iIzBGMjE4QiIgZD0iTTE0NC43MDMsNzYuMTA0VjYzLjE3MmwtMTMuNzA4LTAuMDA0bC0wLjAxMywxNy4wN2MwLDIuMDU2LDEuNTQ5LDMuNzQxLDMuNDYsMy43NDFsNjMuMDIxLTAuMDAxDQoJCQljMS44OTcsMCwzLjQ1Ny0xLjY1OCwzLjQ1Ny0zLjcyMWwtMC4wMDUtNC4xNDZMMTQ0LjcwMyw3Ni4xMDR6Ii8+DQoJCTxwYXRoIGZpbGw9IiMwRjIxOEIiIGQ9Ik0xNzEuOTQ1LDUxLjQyM2wxNC43MzcsMC4wMDNsLTAuMDAzLDE2LjMzM2gxMy43MDFsMC4wMDktNTIuNzU5YzAtMi4wNTMtMS41NC0zLjcxNy0zLjQ1Ni0zLjcxNw0KCQkJbC0xMC4yNDUtMC4wMjRsLTAuMDA1LDE1LjY0aC0xNC4yNmMtMS43NjMtMS43ODYtMy44NjktMy4zNTEtNi4yOTUtNC42MjJsOC4xODYsMC4wMDNjMS45MjEsMC4wMDYsMy40NjItMS42NTEsMy40NjItMy43MQ0KCQkJbDAuMDA2LTQuMjEybC0xOS43OTMsMC4wMjdsLTAuMDI1LTIuMjljMC0yLjA2LTEuNTQ2LTMuNzE2LTMuNDYxLTMuNzE2TDE0NC4yOCw4LjM1NHY2LjAzbC0xOS44My0wLjAwN2wtMC4wMDQsNy44ODVoMTEuNzc5DQoJCQljLTYuOTczLDMuNjM2LTExLjU2Miw5LjczNS0xMS41NjIsMTYuNjQyYy0wLjAwNiwxMS4xMzcsMTEuODYzLDIwLjE2MywyNi41MDcsMjAuMTcNCgkJCUMxNTkuNTkyLDU5LjA3NSwxNjcuMDc0LDU2LjA4NCwxNzEuOTQ1LDUxLjQyM3ogTTE3Ny4xMTksMzQuNzg5aDkuNTYzdjguNzU0bC05LjczMS0wLjAwNGMwLjQ2LTEuNDg2LDAuNzM1LTMuMDI0LDAuNzM1LTQuNjE3DQoJCQlDMTc3LjY4NiwzNy41MDIsMTc3LjQ4MiwzNi4xMjcsMTc3LjExOSwzNC43ODl6IE0xMzcuOTk5LDM5LjE1N2MwLTcuMjA4LDUuODg4LTEzLjA1MywxMy4xNDQtMTMuMDUzDQoJCQljNy4yNjgsMCwxMy4xNSw1Ljg1NywxMy4xNSwxMy4wNjJjMCw3LjIwNy01Ljg5MSwxMy4wNDktMTMuMTU0LDEzLjA0OUMxNDMuODg0LDUyLjIxMiwxMzcuOTk5LDQ2LjM2NCwxMzcuOTk5LDM5LjE1N3oiLz4NCgk8L2c+DQoJPGc+DQoJCTxwYXRoIGZpbGw9IiMwRjIxOEIiIGQ9Ik0yMTIuNTQsNzIuNzk1YzAsMi4yODEsMS41NDEsNC4xMzksMy40NDcsNC4xMzlsMzEuNDc4LDAuMDA5YzEuOTExLDAsMy40NS0xLjg1NSwzLjQ1LTQuMTM5bC0wLjAxNC0zLjcyDQoJCQlsLTI0LjcwMy0wLjAwNGwwLjAxMy00OC4yODlsMTguOTcyLDAuMDE1YzEuOTA1LDAsMy40NDctMS44NDksMy40NDEtNC4xMzhsMC4wMDYtMy44NDFoLTM2LjA2TDIxMi41NCw3Mi43OTV6Ii8+DQoJCTxwYXRoIGZpbGw9IiMwRjIxOEIiIGQ9Ik0yODguNzgyLDE1LjQ3NWMwLjAwNy0yLjI4OS0xLjUzNC00LjE3LTMuNDQ1LTQuMTdsLTEwLjIyLDAuMDF2MjMuNjU4bC03LjI3Ni0wLjAwNGwwLjAxNS0xOS41MDINCgkJCWMwLTIuMjg3LTEuNTQxLTQuMTctMy40NC00LjE3bC0xMC4yMTYsMC4wMDhsLTAuMDE0LDcyLjYwOWgxMy42NDJsMC4wMTMtNDEuMDU3bDcuMjc2LTAuMDI1bDAuMDEzLDQxLjA4MmwxMy42NTItMC4wMDNWMTUuNDc1eiINCgkJCS8+DQoJPC9nPg0KCTxnPg0KCQk8cGF0aCBmaWxsPSIjMEYyMThCIiBkPSJNNDU2LjcxLDExLjI1NmwtMTAuMjQyLDAuMDAzbC0wLjAwOCw3Mi42OGwxMy42OTIsMC4wMDRsMC4wMS02OC45NzcNCgkJCUM0NjAuMTY3LDEyLjkxOCw0NTguNjI2LDExLjI1Niw0NTYuNzEsMTEuMjU2eiIvPg0KCQk8cGF0aCBmaWxsPSIjMEYyMThCIiBkPSJNNDQyLjMxNiw3MS45ODdsLTAuMDA1LTQuMTVsLTQwLjQxNy0wLjAxVjQ2Ljk3NmgzMC43MzdsLTAuMDA3LTMwLjI1OWMwLTIuMDUyLTEuNTU5LTMuNzItMy40NjgtMy43Mg0KCQkJbC00MC45NzUtMC4wMDR2Ny44ODdsMzAuNzU2LTAuMDE0djE4LjI0OWwtMzAuNzU2LTAuMDF2MzIuODZjMCwyLjA1NCwxLjU0MiwzLjcxOCwzLjQ1OCwzLjcyMWw0Ny4yMDksMC4wMTcNCgkJCUM0NDAuNzYzLDc1LjcwNCw0NDIuMzE2LDc0LjAzNiw0NDIuMzE2LDcxLjk4N3oiLz4NCgk8L2c+DQoJPGc+DQoJCTxwYXRoIGZpbGw9IiMwRjIxOEIiIGQ9Ik00NzUuNzY0LDc3LjAzNmgzMi4xNDJsMC4wMTgtNjAuNDc1YzAtMi4wNTYtMS41NjUtMy43Mi0zLjQ3Mi0zLjcybC0xMC4yNDItMC4wMDV2MjIuNTUxaC04LjE5VjE2LjU2MQ0KCQkJYzAtMi4wNTYtMS41NDMtMy43Mi0zLjQ1NC0zLjcybC0xMC4yNDYtMC4wMDV2NjAuMDUzQzQ3Mi4zMTgsNzUuMTc3LDQ3My44NjYsNzcuMDM2LDQ3NS43NjQsNzcuMDM2eiBNNDg2LjAxMiw0My4yNzZoOC4xOTcNCgkJCXYyNS45MDNsLTguMTk3LTAuMDA0VjQzLjI3NnoiLz4NCgkJPHBhdGggZmlsbD0iIzBGMjE4QiIgZD0iTTUyNy42MTIsODQuMDI3SDUxMy45NmwwLjAwNy00MS4wNTJoLTkuODI3di03Ljg5NGg5LjgyN2wwLjAxMS0yMy42NTZsMTAuMjEyLTAuMDA4DQoJCQljMS45MDcsMCwzLjQ1LDEuODc3LDMuNDUsNC4xNjhMNTI3LjYxMiw4NC4wMjd6Ii8+DQoJCTxwYXRoIGZpbGw9IiMwRjIxOEIiIGQ9Ik01MzQuOTI5LDg0LjAyMWwxMy42MzUsMC4wMDRsMC4wMDUtNjguNDMzYzAtMi4yOTgtMS41NDEtNC4xNzEtMy40NS00LjE3MWwtMTAuMTk2LDAuMDFMNTM0LjkyOSw4NC4wMjF6Ig0KCQkJLz4NCgk8L2c+DQoJPGc+DQoJCTxwYXRoIGZpbGw9IiMwRjIxOEIiIGQ9Ik01ODYuMTkyLDc4LjU0OGMxNi43ODksMC4wMDQsMjYuODk1LTE1LjA5LDI2Ljg5OC0zMy43MTZjMC4wMTEtMTguNjI4LTEwLjEwNC0zMy43MjctMjYuODc5LTMzLjczMQ0KCQkJYy0xNi44MTQtMC4wMDEtMjYuOTA2LDE1LjA5Ni0yNi45MiwzMy43MThDNTU5LjI4OCw2My40NDQsNTY5LjM4MSw3OC41NDQsNTg2LjE5Miw3OC41NDh6IE01ODYuMjExLDE4Ljk4NQ0KCQkJYzcuMTI5LDAuMDAxLDEyLjY1MSwxMC42MTcsMTIuNjQ1LDI1LjNjLTAuMDAzLDE0LjY4OS01LjUyNCwyNS45MDQtMTIuNjY1LDI1LjkwMmMtNy4xNTEsMC0xMi42NjgtMTEuMjE3LTEyLjY2OC0yNS45MDcNCgkJCUM1NzMuNTI0LDI5LjU5OSw1NzkuMDQ4LDE4Ljk4NSw1ODYuMjExLDE4Ljk4NXoiLz4NCgkJPHBhdGggZmlsbD0iIzBGMjE4QiIgZD0iTTYzMi4zODYsMTEuMjUzbC0xMC4yNDksMC4wMDhsLTAuMDExLDcyLjczN2wxMy43MSwwLjAwNGwwLjAxMS02OS4wMzUNCgkJCUM2MzUuODUzLDEyLjkxOSw2MzQuMjk2LDExLjI1Myw2MzIuMzg2LDExLjI1M3oiLz4NCgk8L2c+DQoJPGc+DQoJCTxwYXRoIGZpbGw9IiMwRjIxOEIiIGQ9Ik03MTkuOTg2LDg0LjAyNUw3MjAsMTUuMDQ0YzAtMi4wNDctMS41NDYtMy43MS0zLjQ3Mi0zLjcxbC0xMC4yMzgsMC4wMTFsLTAuMDExLDIzLjYwMmgtOS4wMTkNCgkJCWwwLjAwOCw3Ljg4NGg5LjAxMXY0MS4xOUw3MTkuOTg2LDg0LjAyNXoiLz4NCgkJPHBhdGggZmlsbD0iIzBGMjE4QiIgZD0iTTY0Ny45OTIsNzIuNjUyYzAsMi4yODEsMS41NDMsNC4xMzQsMy40NTYsNC4xMzRsNDYuOTE4LDAuMDA3YzEuODk4LDAsMy40MjUtMS44NTMsMy40MjUtNC4xMzMNCgkJCWwtMC4wMTEtMy43MTlsLTQwLjExNy0wLjAwNWwwLjAwNi0yNi4wOTdjMCwwLDI1LjE3LDAsMjcuNjg5LDBjMS45MzIsMCwzLjQzNi0xLjkwOCwzLjQzNi00LjA1N2MwLTIuNTQsMC0zLjgzNiwwLTMuODM2aC0zMS4xMjUNCgkJCVYyMC42NTFsMzQuNDI0LDAuMDIxYzEuODksMCwzLjQyNS0xLjg2NiwzLjQyNS00LjE0NnYtMy44MzloLTUxLjQ5M0w2NDcuOTkyLDcyLjY1MnoiLz4NCgk8L2c+DQoJPGc+DQoJCTxnPg0KCQkJPHBhdGggZmlsbD0iIzBGMjE4QiIgZD0iTTMwNi4wOTIsNjAuMjMzbDU2LjIwNC0wLjAxMWwtMC4wMDYsNC4xNWwtNTYuMjE0LTAuMDE0bC0wLjAwNiwxNS45MzdjMCwyLjA1NSwxLjU1NSwzLjczMSwzLjQ2NSwzLjczMQ0KCQkJCWw2My4wMDgtMC4wMDFjMS45MDcsMCwzLjQ2Mi0xLjY1OSwzLjQ2Mi0zLjcxM3YtNC4xNDJsLTU2LjIxNy0wLjAxNXYtMy45MzJoNTYuMjE3VjUyLjM0N2wtNjkuOTMsMC4wMTdMMzA2LjA5Miw2MC4yMzN6Ii8+DQoJCTwvZz4NCgkJPHBhdGggZmlsbD0iIzBGMjE4QiIgZD0iTTM3Ni4wMTQsMTUuNDE3YzAtMi4yNzQtMS41NDgtNC4xNTktMy40NDctNC4xNTlsLTEwLjIxNywwLjAwN2wwLjAyMSwzNy42OTVoMTMuNjM1TDM3Ni4wMTQsMTUuNDE3eiIvPg0KCQk8cGF0aCBmaWxsPSIjMEYyMThCIiBkPSJNMzQxLjQxNSwzMi40OTVsLTAuMDE4LDE2LjQ2NWgxMy42NjNsMC4wMjktMzMuNTM1YzAtMi4yODMtMS41NDctNC4xNjctMy40NS00LjE2N2wtMTAuMjE2LDAuMDA3DQoJCQlsLTAuMDA4LDEzLjMzM2gtNy4wNjZsLTAuMDMyLDcuODk3SDM0MS40MTV6Ii8+DQoJCTxwYXRoIGZpbGw9IiMwRjIxOEIiIGQ9Ik0zMTcuNTA3LDEwLjk5OWMtMTAuODU5LDAtMTcuOTk4LDkuODM4LTE3Ljk5OCwxOC41ODhjMCw5LjIwNSw3LjQ1MSwxOC41ODIsMTcuOTk4LDE4LjU4Mg0KCQkJYzEwLjU1LDAsMTcuOTY2LTkuMzg0LDE3Ljk2Ni0xOC41ODJDMzM1LjQ3MywyMC41MDQsMzI4LjYyNCwxMC45OTksMzE3LjUwNywxMC45OTl6IE0zMTEuNzg4LDI5LjQ5DQoJCQljMC01LjI5LDIuNTQ1LTExLjA3Niw1LjY5Mi0xMS4wNzZjMy4xNjUsMCw1LjcxNSw1Ljc3NSw1LjcxNSwxMS4wNzZjLTAuMDEsNS4yOTktMi41NSwxMS4wNTYtNS43MTUsMTEuMDQ2DQoJCQlDMzE0LjMyNCw0MC41MzYsMzExLjc4OCwzNC43ODksMzExLjc4OCwyOS40OXoiLz4NCgk8L2c+DQo8L2c+DQo8Zz4NCjwvZz4NCjxnPg0KPC9nPg0KPGc+DQo8L2c+DQo8Zz4NCjwvZz4NCjxnPg0KPC9nPg0KPGc+DQo8L2c+DQo8Zz4NCjwvZz4NCjxnPg0KPC9nPg0KPGc+DQo8L2c+DQo8Zz4NCjwvZz4NCjxnPg0KPC9nPg0KPGc+DQo8L2c+DQo8Zz4NCjwvZz4NCjxnPg0KPC9nPg0KPGc+DQo8L2c+DQo8L3N2Zz4NCg==" alt="현대엘리베이터">
+<div class="privacy-icon">
+          <svg width="36" height="36" viewBox="0 0 24 24"
+            fill="none" stroke="currentColor" stroke-width="1.7">
+            <rect x="5" y="10" width="14" height="11" rx="2"/>
+            <path d="M8 10V6a4 4 0 0 1 8 0v4"/>
+            <path d="M12 14v3"/>
+          </svg>
+        </div>
+
+        <strong>개인정보 보호 모드</strong>
+
+        <small>
+          경보 발생 시 실시간 영상이 활성화됩니다.<br>
+          영상은 저장하지 않습니다.
+        </small>
+      </section>
+
+      <section class="video" id="video">
+        <canvas id="fake" width="640" height="360"></canvas>
+        <img id="live" alt="엘리베이터 안 실시간 영상">
+        <div class="badge">실시간 · 저장 안 함</div>
+      </section>
+
     </section>
   </div>
 
   <div class="right">
+
     <section class="buttons empty" id="buttons"></section>
+
     <section class="log">
-      <h2>기록</h2>
+      <h2>
+        이벤트 로그
+        <small>EVENT HISTORY</small>
+      </h2>
       <ul id="log"></ul>
     </section>
+
   </div>
 </main>
 
@@ -163,6 +750,11 @@ button.calm { background: var(--blue); color: #fff; }
   <button data-demo="knock">벽 두 번</button>
   <span>키보드: s 정지 승인 · d 오탐 해제 · r RESET</span>
 </div>
+
+<footer class="footer">
+  <span>HYUNDAI AI CAMPUS · TEAM 06</span>
+  <span>ON-DEVICE AI SAFETY MONITORING SYSTEM</span>
+</footer>
 
 <script>
 const params = new URLSearchParams(location.search);
@@ -322,5 +914,74 @@ if (DEMO) {
   });
 }
 </script>
-</body>
+
+<!-- LOGO CROP START -->
+<script>
+(() => {
+  const img = document.getElementById("brandSource");
+  const out = document.getElementById("brandLogo");
+
+  function cropLogo() {
+    const c = document.createElement("canvas");
+    c.width = img.naturalWidth;
+    c.height = img.naturalHeight;
+
+    const ctx = c.getContext("2d");
+    ctx.drawImage(img, 0, 0);
+
+    const pixels = ctx.getImageData(
+      0, 0, c.width, c.height
+    ).data;
+
+    let x1 = c.width, y1 = c.height;
+    let x2 = -1, y2 = -1;
+
+    for (let y = 0; y < c.height; y++) {
+      for (let x = 0; x < c.width; x++) {
+        const i = (y * c.width + x) * 4;
+
+        const r = pixels[i];
+        const g = pixels[i + 1];
+        const b = pixels[i + 2];
+        const a = pixels[i + 3];
+
+        const green =
+          g > r + 20 && g > b + 25;
+
+        const yellow =
+          r > 130 && g > 90 &&
+          Math.min(r, g) > b + 40;
+
+        if (a > 80 && (green || yellow)) {
+          x1 = Math.min(x1, x);
+          y1 = Math.min(y1, y);
+          x2 = Math.max(x2, x);
+          y2 = Math.max(y2, y);
+        }
+      }
+    }
+
+    if (x2 < x1 || y2 < y1) {
+      console.warn("로고 심벌 추출 실패");
+      return;
+    }
+
+    out.width = x2 - x1 + 1;
+    out.height = y2 - y1 + 1;
+
+    out.getContext("2d").drawImage(
+      c, x1, y1, out.width, out.height,
+      0, 0, out.width, out.height
+    );
+  }
+
+  if (img.complete && img.naturalWidth) {
+    cropLogo();
+  } else {
+    img.addEventListener("load", cropLogo);
+  }
+})();
+</script>
+<!-- LOGO CROP END -->
+\n</body>
 </html>
